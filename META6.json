@@ -2,6 +2,7 @@
   "name": "DB::DuckDB",
   "version": "0.2.0",
   "auth": "zef:skyter10086",
+  "authors": [ "skyter10086" ],
   "api": "1",
   "description": "DuckDB driver for the Raku DB interface - NativeCall binding over libduckdb",
   "license": "Artistic-2.0",
