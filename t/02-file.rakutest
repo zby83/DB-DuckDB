@@ -1,0 +1,52 @@
+use Test;
+use DB::DuckDB;
+use DB::DuckDB::Error;
+use File::Temp;
+
+# A driver on a *file* database: unlike ':memory:' this exercises DuckDB's
+# instance/file locking, so it proves that the driver opens the database
+# exactly once and shares it between connections.
+
+my $dir  = tempdir.IO;
+LEAVE { try $dir.rmtree }
+my $file = $dir.add('binding-test.duckdb').absolute;
+
+my $db = DB::DuckDB.new(:path($file));
+
+ok $db.connect(:finish).defined, 'connection to a file database';
+is $db.library-version.substr(0, 1), 'v', 'library version looks like a version string';
+
+$db.execute('create table t (i integer, s varchar)');
+$db.execute('insert into t values (?, ?)', 1, 'one');
+$db.execute('insert into t values (?, ?)', 2, 'two');
+
+is $db.query('select count(*) from t').value, 2, 'rows landed in the file';
+
+# Two live connections at once, both seeing the same rows.
+my $c1 = $db.connect;
+my $c2 = $db.connect;
+
+is $c1.query('select count(*) from t').value, 2, 'first connection sees the rows';
+is $c2.query('select count(*) from t').value, 2, 'second connection sees the same rows';
+
+$c1.execute('insert into t values (?, ?)', 3, 'three');
+is $c2.query('select count(*) from t').value, 3, 'insert on one connection is visible on the other';
+
+$c1.finish;
+$c2.finish;
+
+# Closing the driver releases the file lock, so another driver can open it.
+$db.close;
+ok $file.IO.e, 'database file exists on disk';
+
+my $reopened = DB::DuckDB.new(:path($file));
+is $reopened.query('select count(*) from t').value, 3, 'reopened database keeps the rows';
+$reopened.close;
+
+# Missing parent directory is a real error, reported as DB::DuckDB::Error.
+throws-like { DB::DuckDB.new(path => $dir.add('nope/x.duckdb').absolute).connect },
+    DB::DuckDB::Error,
+    message => /'cannot open'|'cannot create'/,
+    'bad path raises DB::DuckDB::Error';
+
+done-testing;

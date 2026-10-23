@@ -1,0 +1,99 @@
+use Test;
+use DB::DuckDB;
+
+# Use a file-backed database so that every pooled connection sees the
+# same catalog (each :memory: handle is its own private database).
+my $db-file = $*TMPDIR.add("db-duckdb-test-{$*PID}.duckdb");
+LEAVE { $db-file.unlink if $db-file.e }
+
+my $db = DB::DuckDB.new(path => $db-file.absolute);
+isa-ok $db, 'DB::DuckDB', 'driver instantiated';
+ok $db.library-version.chars > 0, "libduckdb {$db.library-version} linked";
+
+# ---------------------------------------------------------------- basics
+is $db.query('select 42').value, 42, 'scalar query';
+
+is $db.execute('create table t (i integer, s varchar, d double, b boolean, n integer)'),
+   0, 'create table reports 0 changed rows';
+
+is $db.execute(q:to/SQL/), 1, 'insert reports 1 changed row';
+    insert into t values (1, 'a', 1.5, true, NULL)
+    SQL
+
+is-deeply $db.query('select i, s, d, b, n from t').arrays.map(*.List).List,
+          ((1, 'a', 1.5e0, True, Any),), 'row values and NULL mapping';
+
+# ------------------------------------------------------------ type matrix
+my $row = $db.query(q:to/SQL/).row;
+    select 1::tinyint           as a,
+           300::smallint        as b,
+           70000::integer       as c,
+           1::bigint            as d,
+           255::utinyint        as e,
+           2.5::double          as f,
+           0.5::float           as g,
+           'txt'::varchar       as h,
+           true::boolean        as i,
+           NULL::integer        as j,
+           DATE '2024-05-06'    as k,
+           TIME '12:34:56'      as l,
+           TIMESTAMP '2024-05-06 12:34:56' as m,
+           12.34::decimal(10,2) as n,
+           9007199254740993::hugeint as o
+    SQL
+
+is-deeply $row[0..6], (1, 300, 70000, 1, 255, 2.5e0, 0.5e0), 'integer/float mapping';
+is-deeply $row[7..9], ('txt', True, Any), 'varchar/bool/null mapping';
+is $row[10], '2024-05-06', 'date rendered as ISO text';
+is $row[11], '12:34:56', 'time rendered as text';
+is $row[12], '2024-05-06 12:34:56', 'timestamp rendered as text';
+is $row[13], '12.34', 'decimal rendered losslessly as text';
+is $row[14], '9007199254740993', 'hugeint rendered losslessly as text';
+
+# --------------------------------------------------------------- bindings
+is $db.query('select ? + ?', 1, 2).value, 3, 'positional placeholders';
+is $db.query('select $a * $b', a => 3, b => 4).value, 12, 'named placeholders';
+is $db.query('select ?', Str).value, Any, 'type object binds as NULL';
+is $db.query('select upper(?)', 'abc').value, 'ABC', 'string binding';
+is $db.query('select typeof(?)', 3.5).value, 'DOUBLE', 'numeric binding keeps type';
+
+# ------------------------------------------------------- statement reuse
+$db.execute('create table m (k varchar, v integer)');
+for 1..3 -> $i {
+    $db.execute('insert into m values (?, ?)', "k$i", $i * 10);
+}
+is $db.query('select count(*) from m').value, 3, 'reused prepared statement kept working';
+is-deeply $db.query('select k, v from m order by v').arrays.map(*.List).List,
+          (('k1', 10), ('k2', 20), ('k3', 30)), 'reused statement sees all rows';
+
+my %first = $db.query('select k, v from m order by v limit 1').hash;
+is-deeply %first, { k => 'k1', v => 10 }, 'hash access';
+
+is-deeply $db.query('select 1 as x, 2 as y').names, ('x', 'y'), 'column names';
+
+# ------------------------------------------------------------ transactions
+my $conn = $db.connect;
+$conn.execute('create table tx (i integer)');
+$conn.begin;
+$conn.execute('insert into tx values (1)');
+$conn.rollback;
+is $conn.query('select count(*) from tx').value, 0, 'rollback discards insert';
+
+$conn.begin;
+$conn.execute('insert into tx values (2)');
+$conn.commit;
+is $conn.query('select count(*) from tx').value, 1, 'commit keeps insert';
+
+# ---------------------------------------------------------------- failures
+throws-like { $db.query('select * from no_such_table') },
+    DB::DuckDB::Error, 'unknown table raises DB::DuckDB::Error';
+
+throws-like { $db.execute('not valid sql at all') },
+    DB::DuckDB::Error, 'syntax error raises DB::DuckDB::Error';
+
+# ---------------------------------------------------------------- cleanup
+$conn.finish;
+$db.finish;
+pass 'finished without crashing';
+
+done-testing;

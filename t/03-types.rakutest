@@ -1,0 +1,124 @@
+use lib 'lib';
+use Test;
+use DB::DuckDB;
+
+# Every decoder has to render a value exactly the way DuckDB's own text
+# conversion does, so each case compares the decoded value against
+# `cast(... as varchar)` coming from DuckDB itself.
+
+plan 6;
+
+my $db = DB::DuckDB.new;
+
+{
+    $db.execute("SET TimeZone='UTC'");
+    my $res = $db.query("select cast(TIMESTAMPTZ '2020-01-02 03:04:05+00' as varchar) as t");
+    my $row = $res.row;
+    $res.free;
+    is $row[0], '2020-01-02 03:04:05+00', 'session time zone survives across statements';
+}
+
+my $struct = '{\'a\':1,\'b\':\'x\'}';
+
+my @exprs = (
+    "1::tinyint", "-1::smallint", "1::integer", "(-9223372036854775807 - 1)::bigint",
+    "255::utinyint", "65535::usmallint", "4294967295::uinteger", "18446744073709551615::ubigint",
+    "1.5::float", "-2.25::double", "true", "false",
+    "0.5::decimal(4,1)", "-1.234567890123456789::decimal(38,18)", "12345.6789::decimal(15,4)",
+    "170141183460469231731687303715884105727::hugeint",
+    "(-170141183460469231731687303715884105727 - 1)::hugeint",
+    "340282366920938463463374607431768211455::uhugeint",
+    "12345678901234567890123456789::bignum", "-12345678901234567890123456789::bignum", "0::bignum",
+    "DATE '2020-01-02'", "DATE '1969-12-31'", "TIME '12:34:56'", "TIME '12:34:56.123456'",
+    "TIMESTAMP '2020-01-02 03:04:05'", "TIMESTAMP '2020-01-02 03:04:05.123456'",
+    "TIMESTAMP '1960-05-06 07:08:09.5'",
+    "TIMESTAMP_S '2020-01-02 03:04:05'", "TIMESTAMP_MS '2020-01-02 03:04:05.123'",
+    "TIMESTAMP_NS '2020-01-02 03:04:05.123456789'",
+    "TIMESTAMPTZ '2020-01-02 03:04:05+00'",
+    "TIMETZ '12:34:56+02'", "TIMETZ '12:00:00-09'", "TIMETZ '12:00:00+06:12'",
+    "'550e8400-e29b-41d4-a716-446655440000'::uuid",
+    "INTERVAL 3 DAY", "INTERVAL '1 year 2 months 3 days'",
+    "INTERVAL '4 hours 5 minutes 6 seconds'", "INTERVAL '-1 days'",
+    "'abc'::blob", "''::blob",
+    "[1,2,3]", "[]::int[]", "[1,NULL,3]",
+    "['a','b']::varchar[]", "[1,2,3]::int[3]",
+    $struct,
+    "map([1,2],['a','b'])",
+    "ROW(1,'x',true)",
+);
+
+subtest 'decoded values match DuckDB text rendering' => {
+    plan +@exprs;
+    for @exprs -> $e {
+        my $q = "select ($e) as v, cast(($e) as varchar) as t";
+        my $res = $db.query($q);
+        my $row = $res.row;
+        $res.free;
+
+        my $got  = $row[0];
+        my $want = $row[1];
+        $got = ($got ?? 'true' !! 'false') if $got ~~ Bool;
+        is (($got // 'Any').Str), (($want // 'Any').Str), $e;
+    }
+};
+
+subtest 'NULL round trip' => {
+    plan 4;
+    my $res = $db.query('select NULL as a, 1 as b');
+    my $row = $res.row;
+    $res.free;
+    nok $row[0].defined, 'NULL decodes as undefined';
+    is $row[1], 1, 'neighbour value still intact';
+
+    # Nested types come back as DuckDB's own text rendering, so a NULL
+    # inside a list shows up as the literal NULL rather than being dropped.
+    my $r2 = $db.query('select [1, NULL, 3] as a');
+    my $row2 = $r2.row;
+    $r2.free;
+    is $row2[0], '[1, NULL, 3]', 'list keeps NULL slot';
+    is $row2[0].Str, '[1, NULL, 3]', 'rendered form is stable';
+};
+
+subtest 'chunked result keeps its values' => {
+    plan 3;
+    $db.execute('create or replace table big as select i from range(5000) t(i)');
+    my $res = $db.query('select i from big order by i');
+    my @all;
+    while my $row = $res.row { @all.push: $row[0] }
+    $res.free;
+    is @all.elems, 5000, 'all rows decoded across chunks';
+    is @all[0], 0, 'first row';
+    is @all[4999], 4999, 'last row';
+};
+
+subtest 'time zone rendering follows SET TimeZone' => {
+    plan 3;
+    $db.execute("SET TimeZone='UTC'");
+    my $r1 = $db.query("select TIMESTAMPTZ '2020-01-02 03:04:05+00' as t");
+    my $row1 = $r1.row;
+    $r1.free;
+    is $row1[0], '2020-01-02 03:04:05+00', 'UTC session';
+
+    $db.execute("SET TimeZone='Asia/Shanghai'");
+    my $r2 = $db.query("select TIMESTAMPTZ '2020-01-02 03:04:05+00' as t");
+    my $row2 = $r2.row;
+    $r2.free;
+    is $row2[0], '2020-01-02 11:04:05+08', 'Asia/Shanghai session';
+
+    my $r3 = $db.query("select TIMESTAMPTZ '2020-01-02 03:04:05+00' as t, cast(TIMESTAMPTZ '2020-01-02 03:04:05+00' as varchar) as s");
+    my $row3 = $r3.row;
+    $r3.free;
+    is $row3[0], $row3[1], 'matches DuckDB rendering';
+};
+
+subtest 'uuid text' => {
+    plan 3;
+    is-deeply $db.query("select '550e8400-e29b-41d4-a716-446655440000'::uuid as u").value,
+        '550e8400-e29b-41d4-a716-446655440000', 'canonical uuid';
+    is-deeply $db.query("select '00000000-0000-0000-0000-000000000000'::uuid as u").value,
+        '00000000-0000-0000-0000-000000000000', 'nil uuid';
+    is-deeply $db.query("select 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid as u").value,
+        'ffffffff-ffff-ffff-ffff-ffffffffffff', 'max uuid (sign bit)';
+};
+
+$db.close;

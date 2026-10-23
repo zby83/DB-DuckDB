@@ -1,0 +1,6 @@
+.precomp/
+**/.precomp/
+raku-pm.lock
+*.log
+.DS_Store
+
