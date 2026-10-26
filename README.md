@@ -54,20 +54,45 @@ by-value struct return (see *Design notes*).
 ## Requirements
 
 * Raku 6.d / Rakudo (tested on Rakudo 2025.06, Windows 11)
-* `libduckdb` (tested against **v2.0.0**, works with v1.5.x too), plus the `DB` distribution (`zef install DB`)
+* `DB`, plus `Alien::Libduckdb`, which puts a libduckdb where this module can
+  find it: a prebuilt archive in seconds, a cmake source build as fallback
+  (5-20 minutes). `zef` resolves both automatically.
+
+### Why the Alien dependency is pinned
+
+The DuckDB C API is not ABI-stable across majors: `duckdb_result` is passed by
+value, the `DUCKDB_TYPE` enum was renumbered, and the by-value accessors moved.
+This binding is written and tested against **DuckDB 2.x**, so `META6.json`
+asks for exactly `Alien::Libduckdb:ver<1.1.0>` - the release that ships
+libduckdb 2.0.0 - instead of whatever is newest. Bumping that pin is a
+deliberate act: read `duckdb.h`, check the result struct layout, run `t/`, then
+bump.
+
+As a second line of defence, the driver calls `duckdb_library_version()` right
+before it opens its first database handle and refuses to continue when the
+loaded library is not 2.x:
+
+```
+DB::DuckDB: libduckdb v3.0.0 is not ABI-compatible with this binding, which
+targets DuckDB 2.x; library in use: C:\rakudo\bin\duckdb.dll. ...
+```
+
+That catches what the pin cannot: a `DB_DUCKDB_LIB` override, a stale
+`duckdb.dll` sitting next to `raku`, or a system libduckdb.
 
 ### How the library is located
 
-1. `%DB_DUCKDB_LIB` environment variable, if it points at an existing file
-2. `resources/libraries/duckdb` inside the distribution, if installed with one
-3. next to the running `raku` executable — this covers `C:\rakudo\bin\duckdb.dll`
-4. `/usr/local/lib`, `/usr/lib`, `/opt/homebrew/lib`
-5. bare `duckdb`, letting the OS loader search
+1. `Alien::Libduckdb::shared-lib()` - the private prefix that `zef install`
+   set up (this is the normal path)
+2. `%DB_DUCKDB_LIB` environment variable, if it points at an existing file
+3. `resources/libraries/duckdb` inside the distribution, if installed with one
+4. next to the running `raku` executable - this covers `C:\rakudo\bin\duckdb.dll`
+5. `/usr/local/lib`, `/usr/lib`, `/opt/homebrew/lib`
+6. bare `duckdb`, letting the OS loader search
 
 ```powershell
 $env:DB_DUCKDB_LIB = 'C:\rakudo\bin\duckdb.dll'
 ```
-
 ## Install
 
 ```sh

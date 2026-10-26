@@ -15,6 +15,29 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.3.1 - 2026-10-26
+
+### Changed
+
+* **`Alien::Libduckdb` dependency pinned to an exact version**:
+  `Alien::Libduckdb:ver<1.1.0>`. The C API is not ABI-stable across DuckDB
+  majors - `duckdb_result` layout, `DUCKDB_TYPE` numbering and the by-value
+  accessors all moved - so "whatever Alien is newest" was a silent
+  memory-corruption risk. 1.1.0 is the release that ships libduckdb 2.0.0,
+  which this binding targets.
+* Alien::Libduckdb now installs libduckdb from the upstream prebuilt archive
+  by default and falls back to a cmake source build; nothing changes on this
+  side, the library simply appears in seconds instead of minutes.
+
+### Added
+
+* **ABI guard at first use.** `verify-library()` (exported from
+  `DB::DuckDB::Native`) compares `duckdb_library_version()` with
+  `BINDING-MAJOR` (2) and the driver calls it before opening its first
+  database handle. A 1.x/3.x library reached through `%DB_DUCKDB_LIB`, a
+  stale `duckdb.dll` next to `raku`, or a system libduckdb now dies with an
+  explanatory message instead of corrupting result reads.
+
 ## 0.3.0 — 2026-10-26
 
 ### Fixed

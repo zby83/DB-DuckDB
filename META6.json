@@ -1,6 +1,6 @@
 {
   "name": "DB::DuckDB",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "auth": "zef:skyter10086",
   "authors": [ "skyter10086" ],
   "api": "1",
@@ -8,7 +8,7 @@
   "license": "Artistic-2.0",
   "depends": [
     "DB",
-    "Alien::Libduckdb"
+    "Alien::Libduckdb:ver<1.1.0>"
   ],
   "test-depends": [
     "Test"

@@ -24,6 +24,10 @@ class DB::DuckDB does DB
     has DuckDB-Database $!database;
     has Bool $!opened = False;
 
+    # Whether the loaded libduckdb has been checked against the ABI this
+    # binding targets.  Done once, right before the first handle is opened.
+    has Bool $!abi-checked = False;
+
     # Every connection ever handed out, so `close` can cut them all loose
     # even when the caller dropped the handle without calling `finish`.
     has @!live-connections;
@@ -57,6 +61,12 @@ class DB::DuckDB does DB
 
     method !open-database()
     {
+        # Cheapest place to catch a library/binding mismatch: the shared
+        # object is guaranteed to be resident once this returns, and every
+        # later code path assumes the 2.x ABI.  Runs once per process.
+        verify-library() unless $!abi-checked;
+        $!abi-checked = True;
+
         my DuckDB-Database $database .= new;
         my $rc = duckdb-open($!path, $database);
         if $rc != DuckDBSuccess {

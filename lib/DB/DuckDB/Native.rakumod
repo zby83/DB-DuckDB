@@ -113,6 +113,41 @@ sub duckdb-linked-version(--> Str) is export
     nativecast(Str, $p);
 }
 
+#| The DuckDB major version this binding was written against.  The C API is
+#| not ABI-stable across majors: `duckdb_result` layout, the DUCKDB_TYPE
+#| numbering and the by-value accessors all moved between 1.x and 2.x, so a
+#| 3.x library reached through this module would corrupt memory rather than
+#| fail cleanly.
+constant BINDING-MAJOR is export = 2;
+
+#| Confirm that the library actually loaded matches the ABI bound here.
+#| Called before the first database handle is opened, which is the earliest
+#| point where the shared library is guaranteed to be resident.  Throws by
+#| default; `:!throw` downgrades it to a warning.
+sub verify-library(Bool :$throw = True --> Bool) is export
+{
+    my $reported = duckdb-linked-version();
+
+    # An empty string means the library answered with a null pointer, which
+    # is not something we can reason about -- let the real call fail instead
+    # of masking it with a bogus version error.
+    return True unless $reported.chars;
+
+    my $match = $reported.match(/(\d+)/);
+    my $major = $match ?? +$match[0].Str !! 0;
+    return True if $major == BINDING-MAJOR;
+
+    my $msg = "DB::DuckDB: libduckdb {$reported} is not ABI-compatible with "
+            ~ "this binding, which targets DuckDB {BINDING-MAJOR}.x; "
+            ~ "library in use: {duckdb-lib()}.  Install the matching "
+            ~ "Alien::Libduckdb (META6.json pins it) or point DB_DUCKDB_LIB "
+            ~ "at a {BINDING-MAJOR}.x build.";
+
+    die $msg if $throw;
+    note $msg;
+    False;
+}
+
 #========================================================================
 # Enums (values copied verbatim from the 2.0 duckdb.h)
 #========================================================================
