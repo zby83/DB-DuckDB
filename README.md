@@ -15,7 +15,10 @@ AIGC:
 
 A DuckDB driver for Raku's [DB](https://raku.land/zef:raku-community-modules/DB) interface,
 implemented as a direct [NativeCall](https://docs.raku.org/language/nativecall) binding over
-the DuckDB C API — no C shim, no FFI glue layer, no external process.
+the DuckDB C API — no external process, no hand-maintained FFI layer. The only C code in the
+distribution is a ~20-line pointer bridge that exists because the two remaining by-value
+`duckdb_result` accessors cannot be called safely from NativeCall on SysV platforms; it is
+compiled on first use and skipped entirely on Windows.
 
 ```raku
 use DB::DuckDB;
@@ -110,10 +113,14 @@ convenience here — convert at the call site when you need it.
   three pointers) and its size is asserted at load time, so an ABI change fails loudly instead
   of corrupting memory.
 * **Results are read through the chunk/vector API.** `duckdb_result_chunk_count` /
-  `duckdb_result_get_chunk` hand back a `duckdb_data_chunk` pointer, and each vector's data
+  `duckdb_fetch_chunk` hand back a `duckdb_data_chunk` pointer, and each vector's data
   buffer is read in place; the structs living inside those buffers are dissected field by field
   through `uint32`/`uint64` views, since NativeCall faults on `CStruct` array element access on
-  Windows. No struct is ever returned by value.
+  Windows. No struct is ever returned or taken by value, with one deliberate exception: the two
+  accessors that still declare a by-value `duckdb_result` are called through
+  `DB::DuckDB::Bridge`, which passes the same 48 bytes as a pointer. NativeCall's by-value
+  marshalling happens to work under MS x64 but is miscompiled under SysV, where it surfaced as
+  `unique_ptr` NULL crashes inside DuckDB.
 * **Values are rendered exactly like DuckDB's own `CAST(x AS VARCHAR)`**, not coerced into Raku
   `Date`/`DateTime`/`Rat`. `TIMESTAMP_TZ` is the one piece of session state involved: the vector
   holds UTC microseconds, so the instant is shifted by the session zone's offset (synced from

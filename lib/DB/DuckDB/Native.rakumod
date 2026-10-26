@@ -1,14 +1,20 @@
 use NativeCall;
+use Alien::Libduckdb;
+use DB::DuckDB::Bridge;
 
 #| NativeCall layer for libduckdb — DuckDB C API, targeting **DuckDB 2.0**
 #| (ABI documented by duckdb.h shipped with v2.0.0).
 #|
 #| Design notes
 #| ============
-#| * Only the flat C API is bound.  `duckdb_result` is passed *by value* to
-#|   `duckdb_fetch_chunk`; that is the one struct-by-value call in the whole
-#|   binding, and it is a parameter rather than a return value, which
-#|   NativeCall marshals correctly (verified on the Windows x64 ABI).
+#| * Only the flat C API is bound.  In 2.0 exactly two functions still take
+#|   `duckdb_result` *by value*: `duckdb_fetch_chunk` and
+#|   `duckdb_result_chunk_count`.  NativeCall can only pass a CStruct by
+#|   address, which coincides with the Microsoft x64 convention (large
+#|   structs travel by reference) but not with SysV (they go on the stack),
+#|   so on Linux/macOS those two go through a tiny compiled bridge instead --
+#|   see DB::DuckDB::Bridge.  Every other result accessor already takes
+#|   `duckdb_result *` and binds directly.
 #| * Result rows are read through the chunk/vector API introduced in 2.0:
 #|     duckdb_fetch_chunk -> duckdb_data_chunk_get_vector ->
 #|     duckdb_vector_get_data / duckdb_vector_get_validity
@@ -28,13 +34,25 @@ unit module DB::DuckDB::Native;
 
 my Str $lib-path;
 
+#| Ask Alien::Libduckdb where it put the library it built.  Returned as an
+#| empty IO::Path when the alien module has not built anything yet (e.g. the
+#| module was installed with :no-build), so the caller can fall back to the
+#| legacy probing below.
+sub alien-lib(--> IO::Path)
+{
+    return IO::Path unless try { Alien::Libduckdb::installed() };
+    my $p = try { Alien::Libduckdb::shared-lib() };
+    $p.defined ?? $p.IO !! IO::Path;
+}
+
 #| Resolve the DuckDB shared library.  Order of precedence:
 #|   1. %DB_DUCKDB_LIB environment variable
-#|   2. libduckdb / duckdb next to the running Rakudo executable
+#|   2. the library built by Alien::Libduckdb (the declared dependency)
+#|   3. libduckdb / duckdb next to the running Rakudo executable
 #|      (covers `C:\rakudo\bin`, where v2.0 ships both names)
-#|   3. resources/libraries shipped with the distribution
-#|   4. usual system locations
-#|   5. bare `duckdb`, letting the OS loader search
+#|   4. resources/libraries shipped with the distribution
+#|   5. usual system locations
+#|   6. bare `duckdb`, letting the OS loader search
 sub duckdb-lib(--> Str) is export
 {
     return $lib-path if $lib-path.defined;
@@ -42,6 +60,9 @@ sub duckdb-lib(--> Str) is export
     with %*ENV<DB_DUCKDB_LIB> {
         return $lib-path = .IO.absolute if .chars && .IO.e;
     }
+
+    my $alien = alien-lib();
+    return $lib-path = $alien.absolute if $alien.defined && $alien.e;
 
     my $ext = $*DISTRO.is-win
         ?? '.dll'
@@ -72,6 +93,16 @@ sub duckdb-lib(--> Str) is export
     }
 
     $lib-path = 'duckdb';
+}
+
+#| Library that the two by-value result accessors must bind against.  On
+#| SysV this is the compiled bridge (pointer in, dereferenced copy on the
+#| call site); on Windows the plain library already matches NativeCall.
+sub result-api-lib(--> Str)
+{
+    return duckdb-lib() unless needs-bridge();
+    my $shim = bridge-lib();
+    $shim.chars ?? $shim !! duckdb-lib();
 }
 
 #| Version string of the loaded library, e.g. "v2.0.0".
@@ -298,12 +329,12 @@ sub duckdb-result-error(DuckDB-Raw-Result $result --> Pointer)
 #========================================================================
 
 sub duckdb-result-chunk-count(DuckDB-Raw-Result $result --> uint64)
-    is native(&duckdb-lib) is symbol('duckdb_result_chunk_count') is export { }
+    is native(&result-api-lib) is symbol(bridge-symbol('duckdb_result_chunk_count')) is export { }
 
 #| Pull the next data chunk out of the result; a null chunk means "done".
 #| `duckdb_result` is passed by value here.
 sub duckdb-fetch-chunk(DuckDB-Raw-Result $result --> DuckDB-Data-Chunk)
-    is native(&duckdb-lib) is symbol('duckdb_fetch_chunk') is export { }
+    is native(&result-api-lib) is symbol(bridge-symbol('duckdb_fetch_chunk')) is export { }
 
 sub duckdb-data-chunk-get-size(DuckDB-Data-Chunk $chunk --> uint64)
     is native(&duckdb-lib) is symbol('duckdb_data_chunk_get_size') is export { }
