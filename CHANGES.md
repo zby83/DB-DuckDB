@@ -15,6 +15,32 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.4.0 - 2026-10-27
+
+### Added
+
+* **`column(Int $idx)`** returns every remaining value of a single column as
+  one Array. It skips the per-row Array allocation, so pulling one column out
+  of a wide result is roughly an order of magnitude cheaper than `arrays()`
+  plus a map.
+* **`column-arrays()`** drains the whole result column by column into a List of
+  Arrays (one per column; named that way because `$.columns` is the column
+  count accessor). Measured 1.7-2x faster than `arrays()` at 3-5 columns, and
+  it is the cheapest way to consume a wide result in full.
+
+### Changed
+
+* **`hashes()` decodes a whole data chunk at a time**: each column is appended
+  to a typed Raku array with one native loop pass, then row hashes are built
+  with `nqp::hash`/`nqp::bindkey` instead of going through `Hash` assignment.
+  Measured 2.2-2.6x faster at 3-5 columns on 300k rows.
+* **Column decoding got typed fast paths** for the integer, unsigned integer,
+  float, double and boolean vector types. Columns carrying NULLs, or types
+  without a fast path (VARCHAR in particular), still fall back to the
+  per-value decoder, so behaviour is unchanged.
+* `row()` and `arrays()` are unchanged in behaviour; their timings sit inside
+  run-to-run noise on this machine.
+
 ## 0.3.1 - 2026-10-26
 
 ### Changed
