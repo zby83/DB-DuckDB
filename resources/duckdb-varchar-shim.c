@@ -31,6 +31,12 @@
  * agreement at load time instead of trusting the comment above.
  */
 
+/* process_vm_readv()/struct iovec need _GNU_SOURCE; it has to be defined
+ * before the first system header. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -93,6 +99,53 @@ static int dkd_safe_copy(void *dst, const void *src, uint64_t len)
 }
 #else
 #define DKD_EXPORT __attribute__((visibility("default")))
+
+#if defined(__linux__)
+#include <sys/uio.h>
+#include <unistd.h>
+
+/* Linux counterpart of VirtualQuery: /proc/self/maps tells us whether the
+ * start of the range is mapped readable and where that mapping ends.  Only
+ * the first mapping is considered, which is deliberately conservative -- a
+ * range that continues into a second mapping is reported short and the
+ * caller falls back. */
+static uint64_t dkd_readable_bytes(const void *p, uint64_t want)
+{
+    FILE *f;
+    char line[512];
+    uintptr_t addr = (uintptr_t)p;
+    uint64_t got = 0;
+
+    if (!p || !want) return 0;
+    f = fopen("/proc/self/maps", "r");
+    if (!f) return want; /* no maps to consult; the copy below still guards */
+
+    while (fgets(line, sizeof line, f)) {
+        unsigned long start = 0, end = 0;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
+        if (addr < start || addr >= end) continue;
+        if (perms[0] == 'r') got = (uint64_t)(end - addr);
+        break;
+    }
+    fclose(f);
+    return got > want ? want : got;
+}
+
+/* process_vm_readv() reports EFAULT instead of taking the process down, which
+ * is exactly the behaviour ReadProcessMemory gives us on Windows. */
+static int dkd_safe_copy(void *dst, const void *src, uint64_t len)
+{
+    struct iovec local;
+    struct iovec remote;
+    if (!len) return 1;
+    local.iov_base  = dst;
+    local.iov_len   = (size_t)len;
+    remote.iov_base = (void *)src;
+    remote.iov_len  = (size_t)len;
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)len;
+}
+#else
 static uint64_t dkd_readable_bytes(const void *p, uint64_t want)
 {
     (void)p;
@@ -104,6 +157,7 @@ static int dkd_safe_copy(void *dst, const void *src, uint64_t len)
     memcpy(dst, src, len);
     return 1;
 }
+#endif
 #endif
 
 typedef union {
