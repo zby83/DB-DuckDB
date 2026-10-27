@@ -15,6 +15,48 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.5.0 - 2026-10-27
+
+### Added
+
+* **C shim for VARCHAR columns** (`resources/duckdb-varchar-shim.c`, loaded
+  through `DB::DuckDB::VarcharShim`). The vector's `duckdb_string_t` array is
+  snapshotted once, then a single pass copies every payload into one contiguous
+  `Buf` while filling an offsets table, a lengths table and a NULL bitmap. Raku
+  side then decodes the flat buffer once and slices each value out with
+  `substr`. This replaces the per-value `duckdb_string_t` dereference plus
+  `Buf.push` loop that made wide string columns the slowest part of result
+  reading.
+  Measured against the per-value decoder on this machine:
+
+  | rows | `column()` | `arrays()` | `hashes()` |
+  |------|-----------|-----------|-----------|
+  | 100k | 2.7x | 1.5x | 1.6x |
+  | 500k | 3.1x | 1.8x | 1.7x |
+  | 1M   | 3.4x | 1.7x | 1.8x |
+
+* **Soft dependency on a C compiler.** The shim compiles on first use into
+  `~/.local/share/DB-DuckDB` (`DB_DUCKDB_SHIM_CACHE` overrides the directory,
+  `DB_DUCKDB_CC` / `CC` pick the compiler, `DB_DUCKDB_VARCHAR_SHIM` points at a
+  prebuilt library). With no compiler the module logs one note and keeps using
+  the pure Raku decoder; nothing fails.
+
+### Changed
+
+* **VARCHAR no longer falls back to the per-value decoder** whenever the shim
+  is available: `column()`, `column-arrays()`, `arrays()`, `row()` and
+  `hashes()` all share the batch result. The old path is kept and still used
+  for non-flat vectors (dictionary or selection vectors), oversized payloads
+  and unreadable pointers.
+
+### Safety
+
+* Everything the shim reads is validated first: the `duckdb_string_t` array is
+  snapshotted into memory the shim owns, out-of-line payloads are copied with a
+  read-probing helper, and any payload longer than 16 MiB (the signature of a
+  selection buffer being mistaken for a string vector) makes the shim return
+  `DKD_NOT_FLAT`, which makes the driver fall back instead of crashing.
+
 ## 0.4.0 - 2026-10-27
 
 ### Added

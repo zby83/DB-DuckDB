@@ -43,10 +43,12 @@ Early but working. Implemented and covered by tests:
 * driver: `new`, `connect`, `query`, `execute`, `close`, `library-version`
 * connection: `prepare`, `prepare-nocache`, `query`, `execute`, `begin`, `commit`, `rollback`, `ping`, `finish`
 * statement: positional `?` and named `$name` placeholders (DuckDB syntax; `:name` is not supported), binding and rebinding, `execute`
-* result: `value`, `row`, `array`, `hash`, `arrays`, `hashes`, `names`, `rows`, `rows-changed`, `free`
+* result: `value`, `row`, `array`, `hash`, `arrays`, `hashes`, `column`, `column-arrays`, `names`, `rows`, `rows-changed`, `free`
 
 Results are read chunk by chunk out of the vectors and decoded in Raku (`DB::DuckDB::Decoder`),
-because 2.0 stopped rendering several types through `duckdb_value_varchar`.
+because 2.0 stopped rendering several types through `duckdb_value_varchar`. `VARCHAR` columns
+are unpacked in bulk by a small C shim (see *Design notes*) and fall back to the per-value
+decoder when the shim cannot be built.
 
 Not implemented (yet): callbacks/UDFs, extension loading, `Appender`, and anything that needs a
 by-value struct return (see *Design notes*).
@@ -57,6 +59,29 @@ by-value struct return (see *Design notes*).
 * `DB`, plus `Alien::Libduckdb`, which puts a libduckdb where this module can
   find it: a prebuilt archive in seconds, a cmake source build as fallback
   (5-20 minutes). `zef` resolves both automatically.
+* *Optional:* a C compiler for the `VARCHAR` shim. It is not required - without
+  one the driver just logs a note and uses the slower pure Raku decoder. Set
+  `DB_DUCKDB_CC` if the compiler is not called `cc`/`gcc`/`clang` and not in one
+  of the usual Windows toolchain directories.
+
+### The VARCHAR shim
+
+`resources/duckdb-varchar-shim.c` is a self-contained C file: it does not
+include `duckdb.h` and does not link libduckdb, it only knows the byte layout of
+`duckdb_string_t`. It is compiled on first use (one `gcc -O2 -shared`) into
+`~/.local/share/DB-DuckDB` and reloaded from there afterwards; it is rebuilt
+whenever the `.c` file it came from is newer.
+
+| variable | effect |
+|---|---|
+| `DB_DUCKDB_VARCHAR_SHIM` | path of a prebuilt shim library; skips the build |
+| `DB_DUCKDB_SHIM_CACHE` | where the built library is cached |
+| `DB_DUCKDB_CC` / `CC` | compiler to use |
+| `DB_DUCKDB_NO_VARCHAR_SHIM=1` | never use the shim (pure Raku decoder) |
+| `DB_DUCKDB_SHIM_TRACE` | path of a log file; the shim appends a line per step (survives a hard crash, unlike stderr) |
+
+The two paths are cross-checked in `t/04-varchar-shim.rakutest`: both digests
+of the same table have to match byte for byte.
 
 ### Why the Alien dependency is pinned
 
@@ -155,6 +180,21 @@ convenience here — convert at the call site when you need it.
   when their connection is dropped. `close` also tears down connections the caller forgot to
   `finish`, because DuckDB will not release the file lock until every connection and prepared
   statement is gone.
+* **`VARCHAR` is unpacked in bulk by a C shim.** Decoding a string column one
+  `duckdb_string_t` at a time and `Buf.push`-ing each payload was the slowest
+  thing in result reading (and pure-Raku batching was slower still, because
+  every payload still had to be copied byte by byte). `duckdb-varchar-shim.c`
+  snapshots the vector's `duckdb_string_t` array once, then copies every payload
+  into one flat buffer while writing an offsets table, a lengths table and a
+  NULL bitmap; Raku decodes that buffer once and slices values out with
+  `substr`. Measured 2.7-3.4x on `column()` and 1.5-1.8x on `arrays()`/`hashes()`
+  at 100k-1M rows.
+  The shim never trusts the pointers it is handed: the `string_t` array is
+  copied into memory it owns before being walked, out-of-line payloads are read
+  through a probing copy, a payload longer than 16 MiB (the signature of a
+  selection buffer mistaken for a string vector) and any unreadable pointer make
+  it return `DKD_NOT_FLAT`, which is the signal to fall back to the per-value
+  decoder for that chunk.
 * **Works on Windows without an import library**: the DLL is loaded at runtime, so the MSVC
   `.lib` that ships with the C API is not needed.
 

@@ -4,6 +4,36 @@ use DB::DuckDB::Decoder;
 use NativeCall;
 use nqp;
 
+# The optional C VARCHAR unpacker, resolved at most once per process.  It is
+# loaded with `require` (not `use`) because the module dies when the shim
+# could not be compiled, and that must not take the whole driver down: the
+# per-value decoder remains a correct fallback.
+my $varchar-unpacker;
+my Bool $varchar-probed = False;
+
+sub varchar-unpacker()
+{
+    return $varchar-unpacker if $varchar-probed;
+    $varchar-probed = True;
+
+    # Escape hatch, also used by the tests to compare both code paths.
+    if %*ENV<DB_DUCKDB_NO_VARCHAR_SHIM> {
+        return $varchar-unpacker = Nil;
+    }
+
+    $varchar-unpacker = (try {
+        my $mod = (require ::('DB::DuckDB::VarcharShim::Native'));
+        # The shim declares its entry points with `our sub`, so they live in
+        # the module's WHO table under their sigil-prefixed name.  Looking the
+        # symbol up by name would work too but yields a soft Failure when the
+        # module was precompiled with an older revision, which then blows up
+        # later inside a DESTROY -- so probe the table and check it is Callable.
+        my $sub = $mod.WHO<&unpack-varchar>;
+        $sub.defined && $sub ~~ Callable ?? $sub !! Nil;
+    }) // Nil;
+    $varchar-unpacker;
+}
+
 class DB::DuckDB::Result does DB::Result
 {
     has DuckDB-Raw-Result $.raw is required;
@@ -197,13 +227,32 @@ class DB::DuckDB::Result does DB::Result
     #| per-value decoder when the fast path does not apply.
     method !append-column(@dst, Int $col, uint64 $size --> Nil)
     {
+        return if $size == 0;
+
         my $vec = duckdb-data-chunk-get-vector($!chunk, $col);
         my $lt  = duckdb-vector-get-column-type($vec);
         my int32 $tid = duckdb-get-type-id($lt);
-        my Bool $done = self!decode-into(@dst,
-            duckdb-vector-get-data($vec), $tid,
-            duckdb-vector-get-validity($vec), $size);
-        duckdb-destroy-logical-type($lt);
+        my Pointer $data     = duckdb-vector-get-data($vec);
+        my Pointer $validity = duckdb-vector-get-validity($vec);
+
+        my Bool $done = self!decode-into(@dst, $data, $tid, $validity, $size);
+
+        # VARCHAR is the one type whose per-value cost is dominated by string
+        # assembly rather than by boxing, so it goes through the C shim:
+        # one buffer, one offset table, one slice per value.
+        if !$done && $tid == DUCKDB_TYPE_VARCHAR {
+            with varchar-unpacker() -> &unpack {
+                my Pointer $mask = $validity.defined ?? $validity !! Pointer;
+                my $unpacked = unpack($data, $mask, $size);
+                # Nil means the shim refused: the chunk vector is not flat
+                # (dictionary/selection vector), so read it value by value.
+                if $unpacked.defined {
+                    @dst.append: |$unpacked;
+                    return;
+                }
+            }
+        }
+
         unless $done {
             my &decoder = @!decoders[$col];
             my uint64 $r = 0;

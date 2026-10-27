@@ -1,0 +1,117 @@
+﻿use Test;
+use DB::DuckDB;
+use DB::DuckDB::VarcharShim;
+
+# The shim is optional: when it cannot be built, Result falls back to the
+# per-value decoder.  The interesting assertions therefore skip when the
+# environment has no C compiler, but both code paths are still compared
+# whenever the shim is present.
+
+my $db-file = $*TMPDIR.add("db-duckdb-varchar-{$*PID}.duckdb");
+LEAVE { $db-file.unlink if $db-file.e }
+
+my $db = DB::DuckDB.new(path => $db-file.absolute);
+LEAVE { $db.finish }
+
+my $shim = shim-active();
+
+# ------------------------------------------------------------- correctness
+$db.execute('create table v (id integer, s varchar)');
+my $inserted = $db.execute(q:to/SQL/);
+    insert into v
+    select i,
+           case i % 6
+             when 0 then NULL
+             when 1 then ''
+             when 2 then 'short_' || i
+             when 3 then 'a_payload_longer_than_twelve_bytes_' || i
+             when 4 then '中文值_' || i
+             else 'mix混合_' || i || '_tail'
+           end
+      from range(1, 3001) t(i)
+    SQL
+is $inserted, 3000, 'inserted 3000 rows';
+
+my @vals = $db.query('select id, s from v order by id').column(1);
+
+is @vals.elems, 3000, 'column() returns every row';
+
+# Cross check against DuckDB's own view of the data rather than against
+# hand written expectations.
+my $stats = $db.query(q:to/SQL/).row;
+    select sum(length(s)) as chars,
+           count(*) filter (where s is null) as nulls,
+           count(*) filter (where s = '') as empties
+      from v
+    SQL
+
+my $chars = 0;
+my $nulls = 0;
+my $empties = 0;
+for @vals -> $v {
+    if $v.defined {
+        $chars += $v.chars;
+        $empties++ if $v eq '';
+    } else {
+        $nulls++;
+    }
+}
+
+is $chars,   $stats[0], 'total character count matches DuckDB';
+is $nulls,   $stats[1], 'NULL rows come back as Any';
+is $empties, $stats[2], 'empty strings stay empty strings';
+
+is @vals[0], '',  'empty string row';
+cmp-ok @vals[1], '~~', /^ 'short_' \d+ $/, 'inlined payload';
+cmp-ok @vals[2], '~~', /^ 'a_payload_longer_than_twelve_bytes_' \d+ $/,
+    'out-of-line payload';
+is @vals[3], '中文值_4', 'multibyte payload';
+is @vals[4], 'mix混合_5_tail', 'mixed payload';
+is-deeply @vals[5], Any, 'NULL row comes back as Any';
+
+# Row oriented readers share the same column buffer.
+my @rows = $db.query('select id, s, s as s2 from v order by id').arrays;
+is @rows.elems, 3000, 'arrays() returns every row';
+is-deeply @rows[2].List,
+    (3, 'a_payload_longer_than_twelve_bytes_3',
+        'a_payload_longer_than_twelve_bytes_3'),
+    'arrays() row content';
+is-deeply @rows[4].List, (5, 'mix混合_5_tail', 'mix混合_5_tail'),
+    'arrays() multibyte row';
+is-deeply @rows[5][1], Any, 'arrays() NULL mapping';
+is @rows[0][1], '', 'arrays() empty string row';
+
+my @hashes = $db.query('select id, s from v order by id').hashes;
+is @hashes.elems, 3000, 'hashes() returns every row';
+is @hashes[3]<s>, '中文值_4', 'hashes() multibyte value';
+
+# ------------------------------------------------------- both paths agree
+if $shim {
+    my $exe    = $*EXECUTABLE.absolute;
+    my $script = $?FILE.IO.parent.add('varchar-digest.raku').absolute;
+
+    sub run-digest(Bool $without-shim --> Str) {
+        my %env = %*ENV;
+        if $without-shim {
+            %env<DB_DUCKDB_NO_VARCHAR_SHIM> = '1';
+        }
+        else {
+            %env<DB_DUCKDB_NO_VARCHAR_SHIM>:delete;
+        }
+        my $proc = run($exe, '-Ilib', $script, :out, :err, :env(%env));
+        my $out = $proc.out.slurp(:close);
+        my $err = $proc.err.slurp(:close);
+        is $proc.exitcode, 0, "digest script exits cleanly (shim={!$without-shim})"
+            or diag $err;
+        $out;
+    }
+
+    my $with-shim = run-digest(False);
+    my $no-shim   = run-digest(True);
+    is $with-shim, $no-shim, 'C shim and per-value decoder agree byte for byte';
+    ok $with-shim.chars > 0, 'digest output is not empty';
+}
+else {
+    skip 'no C compiler available, shim build skipped', 1;
+    ok True, 'driver still works without the shim';
+}
