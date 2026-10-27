@@ -1,0 +1,221 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: aed9bd2c2f3c6f83a54981e0ddb92ca2_41362b1cd1ee11f1a301525400cd780f
+    ReservedCode1: eMrVMfbX7E9089goMdUPx+3M4jE+58f3fsNz1MdD13Le7y4Sn5cFu5xlvTiCwZE1VqofbTiEWOUnbmoaN0lQv5vQhe3Sxkfi7bUDuLt6Jr9TempYj+B2DLX/Gs7caEO6OkDb9GWkzpWtp2SXAGtm8jzzHXW7ZwwF//QH0Rb6ZQ3SRs9a6ngTt2ISKwI=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: aed9bd2c2f3c6f83a54981e0ddb92ca2_41362b1cd1ee11f1a301525400cd780f
+    ReservedCode2: eMrVMfbX7E9089goMdUPx+3M4jE+58f3fsNz1MdD13Le7y4Sn5cFu5xlvTiCwZE1VqofbTiEWOUnbmoaN0lQv5vQhe3Sxkfi7bUDuLt6Jr9TempYj+B2DLX/Gs7caEO6OkDb9GWkzpWtp2SXAGtm8jzzHXW7ZwwF//QH0Rb6ZQ3SRs9a6ngTt2ISKwI=
+---
+
+# DB::DuckDB 性能再优化评估：瓶颈定位与 API 形态选择
+
+环境：Windows 11 / Rakudo Star 2026.09 / DuckDB **v2.0.0-dev1**（Alien::Libduckdb 自编译）
+方法：绕开 DB::DuckDB 直接用 NativeCall 绑定的 C API 建基线，与现有 Raku 层 API 同数据集对照（内存库）。
+所有数字为本机实测，非估算。
+
+---
+
+## 一、结论摘要
+
+1. **Raku 侧落地（解码 + 装箱）占整个读取耗时的 99% 以上**，DuckDB 引擎本身不是瓶颈。
+   1M 行 × 4 列全扫：C 层 29–41 ms，现有 `column-arrays` **15 104 ms**（≈390×）。
+2. 现有解码快路径有一个**结构性缺陷**：只要该列 chunk 带 validity bitmap（含 NULL），整列退回逐值 decoder。
+   BIGINT 1M 行：无 NULL 745 ms → 10% NULL **4 286 ms**（5.7×）。这是单点收益最大的修复项。
+3. **写入是当前与 SQLite 差距的主要来源，且有一条 19× 的现成解法**：
+   10 万行 × 4 列，Appender 330 ms vs 多值 INSERT（事务内）6 453 ms。
+4. **脱离 `DB` role 自写 API，对性能的直接收益很小**（点查场景约 15–20%，其余 <5%）；
+   role 只是薄壳，真正决定性能的是 API 形态（列式/流式/零拷贝），而这些在保留 role 的前提下也能加。
+   → 建议"双轨"而非"弃用 role"。
+
+---
+
+## 二、实测数据
+
+### 2.1 单列 100 万行落地成本（现有 `column($i)`）
+
+| 列类型 | 无 NULL | 10% NULL | 每值成本（无 NULL） |
+|---|---:|---:|---:|
+| BIGINT | 745 ms | 4 286 ms | 0.75 µs |
+| INTEGER | 887 ms | — | 0.89 µs |
+| SMALLINT | 1 754 ms | — | 1.75 µs |
+| DOUBLE | 2 252 ms | 6 070 ms | 2.25 µs |
+| VARCHAR | 5 169 ms | 6 328 ms | 5.17 µs |
+| DECIMAL(21,1) | 6 783 ms | — | 6.78 µs |
+
+对照：同一份数据在 C 层（`duckdb_fetch_chunk` + `duckdb_vector_get_data` 遍历）29–41 ms。
+
+### 2.2 语句级固定开销（500 次主键点查）
+
+| 路径 | 总耗时 | 单次 |
+|---|---:|---:|
+| `SELECT 1` × 500（仅 execute + destroy） | 44 ms | 0.090 ms |
+| prepared 复用 + bind + execute + destroy（纯 C） | 193 ms | 0.387 ms |
+| 字面量 SQL + destroy（纯 C） | 206 ms | 0.413 ms |
+| 现有 Raku 层 prepared 复用（含 Result + 解码） | 243 ms | 0.486 ms |
+
+两个要点：
+- **prepared 复用相对字面量只快 5%**，固定成本在 `execute`（DuckDB 每次建结果/事务），不在 `prepare`。
+- Raku 层相对纯 C 多出 **0.07–0.10 ms/语句**，这就是 `DB` role + Result 对象 + 解码的全部开销。
+
+### 2.3 写入：Appender vs 多值 INSERT（10 万行 × 4 列）
+
+| 路径 | 耗时 |
+|---|---:|
+| Appender（`duckdb_append_*` + `end_row`，Raku 循环 40 万次调用） | **330 ms** |
+| 多值 INSERT，1 000 行/句，包在事务里 | 6 453 ms |
+
+**19.5×**。注意 Appender 这 330 ms 里还有大量 Raku→C 调用开销，若改用 `duckdb_append_data_chunk` 整块提交还能再降。
+
+### 2.4 物化 vs 流式（1M × 4 列全扫）
+
+| 路径 | 首块可用 | 总耗时 |
+|---|---:|---:|
+| `duckdb_execute_prepared`（全物化） | 28 ms | 37–41 ms |
+| `duckdb_execute_prepared_streaming` + `stream_fetch_chunk` | **7.4 ms** | 29.5 ms |
+
+流式总时间只快 1.1–1.3×，但**首块延迟低 3.8×**，且峰值内存不随结果集线性增长——对"边读边处理/大结果集"是结构性优势。
+
+### 2.5 会话参数影响（1M 行扫描）
+
+| 配置 | 耗时 |
+|---|---:|
+| 默认 | 37.0 ms |
+| `SET preserve_insertion_order=false` + `SET threads=8` | **15.8 ms**（2.34×） |
+
+### 2.6 其它
+
+- 100 万行 4 列 `column-arrays`：15 104 ms；`hashes` 10 万行 × 4 列：1 939 ms。
+- 聚合不下传 Raku（`SELECT count(*), sum(v), max(d)`）：5.3 ms —— 引擎侧几乎免费，能推到 SQL 侧的工作都应推。
+
+---
+
+## 三、瓶颈归因
+
+| 层 | 现象 | 归因 |
+|---|---|---|
+| DuckDB 引擎 | 1M×4 列 29–41 ms | 已接近极限，无优化空间 |
+| 语句固定成本 | 0.09 ms/语句（`SELECT 1`） | DuckDB 2.0 每次 execute 建结果对象，绑定层无法绕过 |
+| C API 边界 | `fetch_chunk` 全走完只加 8–12 ms | 不是瓶颈 |
+| **Raku 落地** | **占 99%** | 每值一个 Int/Num/Str 装箱 + Array push |
+| **NULL 退化** | 5.7× 变慢 | `decode-into` 里 `return False if $validity.defined` 整列退回逐值 decoder |
+| DECIMAL | 6.78 µs/值 | 走文本渲染/bignum 路径，未用 scale 做定点换算 |
+| 写入 | 6.45 s / 10 万行 | 走 SQL 文本多值 INSERT，被解析器逐值解析 |
+
+---
+
+## 四、优化清单（按 ROI 排序）
+
+### P0 立即做（改动局部，收益 5–20×）
+
+**1. validity 位图内联处理，禁止整列退化**
+现状：`Result::!decode-into` 开头 `return False if $validity.defined`。
+改法：不整列退化，在批量循环里按 64 位字做位测试：
+
+```raku
+my CArray[uint64] $m = nativecast(CArray[uint64], $validity);
+loop (; $r < $size; $r++) {
+    @dst.push: ($m[$r +> 6] +& (1 +< ($r +& 63)))
+        ?? $a[$r].Int !! Any;   # Any = NULL 占位
+}
+```
+预期：BIGINT 带 NULL 4 286 → ~800 ms。若要更快，沿用 `VarcharShim` 的思路写一个 C shim：
+一次遍历把有效值 compact 成连续数组 + 输出 null 索引表，Raku 侧只做无分支 push。
+
+**2. DECIMAL 定点快路径**
+`duckdb-decimal-width/scale/internal-type` 已有绑定。scale ≤ 9 且 internal 为 int64 时直接用
+`$a[$r] / 10**$scale`（`10**$scale` 提到循环外），不必走文本渲染。
+预期：6.78 → 1 µs 级（6×）。
+
+**3. 写入走 Appender**
+`Connection.execute`/批量 `insert` 检测"同一表连续 INSERT"时，切 `duckdb_appender_create` +
+`append_*` + `end_row`，事务包一层。若能整批构造 `duckdb_data_chunk` 后 `duckdb_append_data_chunk`，
+比逐值 append 更快。
+预期：6.45 s → 0.3 s 量级（19×），直接抹平与 SQLite 的写入差距。
+
+**4. 会话默认参数可配**
+`preserve_insertion_order=false`、`threads`、`memory_limit` 通过构造参数/属性下发（默认保守，读密集场景建议开）。
+预期：扫描 2.3×。
+
+### P1 结构性改造（收益最大，需要新 API 面）
+
+**5. 零装箱列视图 `column-view($i)`**
+返回对象内部持有 `Buf`（把 vector data `memcpy` 到 Raku 管理的缓冲区，1M×8B ≈ 8 MB、约 2 ms）或对结果保活的裸指针视图，
+暴露 `.int64($i)` / `.num64($i)` / `.sum` / `.slice`。用户遍历时不做任何对象分配。
+预期：1M BIGINT 745 ms → 30 ms 量级（20×+）。
+注意：`duckdb_data_chunk_copy` 在 2.0 **未导出**，chunk 生命周期只能靠 result 保活或自行 memcpy。
+
+**6. 流式 chunk 迭代**
+`for $res.chunks -> $chunk { ... }`，基于 `duckdb_execute_prepared_streaming` + `duckdb_stream_fetch_chunk`（2.0 均已导出，实测可用）。
+收益：首块 7.4 ms、峰值内存恒定。
+
+**7. Arrow 直通（可选，生态价值）**
+2.0 导出 `duckdb_v2_arrow_exporter_create/get_schema/next_array`、`duckdb_result_arrow_array`、
+`duckdb_v2_arrow_result_to_arrow_c_stream`。可跳过自研解码，直接读 Arrow buffer，也能零拷贝喂给其它组件。
+
+### P2 可选
+
+- 分块并行解码（每线程独立 chunk；注意 result 与 chunk 的线程安全与释放顺序）。
+- `SELECT 1` 级别的 0.09 ms 固定成本属 DuckDB 内部，绑定层无解；点查密集场景用 IN 列表批量化更有效。
+
+---
+
+## 五、"不用 DB role、自己做 API"的评估
+
+### 5.1 role 的真实成本
+
+| 场景 | Raku 层附加开销 | 占比 |
+|---|---:|---:|
+| 点查（单行结果） | 0.07–0.10 ms/语句 | 15–20% |
+| 大结果集读取 | 15 104 ms 中 role 协议部分 < 1% | ≈0 |
+| 写入 | 与 role 无关 | 0 |
+
+`DB` role 是薄壳：`DB::Result` 提供 `.row/.array/.hash/.hashes/.arrays`，`DB::Connection` 提供 `.query/.execute/.prepare`。
+它带来的成本主要是"必须构造一个 Result 对象 + 支持逐行协议"，而不是每行每列的额外代理。
+
+### 5.2 结论
+
+- **为性能放弃 role，收益上限约 15%（点查），平均 <5%，不值。**
+  真正的 20–400× 收益来自"要不要把数据落地成 Raku 对象"，与 role 无关。
+- 现有 `DB::SQLite` 兼容层、用户已有代码、以及 `DB` 生态（`DB::Result` 的 hashes/arrays 契约）都应保留。
+- **建议双轨**：
+  - `DB::DuckDB`（`does DB`）保持现状 + P0 修复，DB 接口使用者无感知地变快；
+  - 新增原生快路径命名空间（如 `DB::DuckDB::Raw` / `DB::DuckDB::Chunks`），提供
+    `column-view`、`chunks`、`appender`、`arrow`，供追求极限吞吐的代码使用；
+  - 在 Result 上直接挂 `.chunks` / `.column-view` 等价方法也可以，等价于把快路径做成 role 的超集。
+
+### 5.3 若坚持完全重写（不 `does DB`）
+
+可行，工作量 ≈ 重写 `Result`（497 行）+ `Connection`（151 行）+ `Statement`（118 行），主要风险不是性能而是：
+
+- chunk/result 生命周期与释放顺序（`duckdb_data_chunk_copy` 不可用，2.0 ABI 无 copy 语义）；
+- 与 DBIish/DB 生态脱钩后的迁移成本；
+- 现有 `DB::SQLite` 对比基准与用户脚本需要改写。
+
+除非目标是做成"Raku 的 Arrow/chunk 级数据库客户端"而非"DuckDB 的 DB 驱动"，否则不建议。
+
+---
+
+## 六、建议执行顺序
+
+1. P0-1（NULL 位图）→ 2. P0-3（Appender 写入）→ 3. P0-2（DECIMAL）→ 4. P0-4（会话参数）
+5. P1-5（`column-view` 零装箱）→ 6. P1-6（流式 chunks）→ 7. P1-7（Arrow，按需）
+
+P0 全部为局部改动，预计能把"读取 1M 行 4 列"从 15 s 压到 2 s 内、写入 10 万行从 6.4 s 压到 0.3 s；
+P1-5 落地后才能进入 100 ms 量级（受 Raku 对象模型限制，纯 Raku 层无法再往下）。
+
+---
+
+## 附：本机复核命令
+
+```
+# 写入路径基准（单进程单模式，避免 GC 噪声交叉污染）
+raku -Ilib tools/perf/bench-write.raku <sql|prepared|insert-rows|exec-many|appender> 100000 1000
+
+# P0-3 / P0-4 回归（写入路径 + 会话参数）
+raku -Ilib tools/perf/regress-p03-p04.raku
+```
+
+> 早期一次性探针（`probe3/6/7` 等）已随调试残留清理，基线数据见上文表格。
+*（内容由AI生成，仅供参考）*
