@@ -57,6 +57,15 @@ when the `DB` role contract is broken.
   instead.
 * **`t/04-varchar-shim.rakutest`** had no `done-testing`, which turned the whole
   suite's TAP plan into a failure even though every assertion passed.
+* **A reordered `INSERT` column list silently wrote DEFAULTs.** The appender
+  fast path maps the statement's column order back onto table order using the
+  index list from the insert plan, which lives in a Hash slot and therefore
+  comes back itemized (`$(1, 2, 0)`). Assigning that into an array without
+  `.List` produced a one-element array holding the whole list, so each row was
+  appended as one sliced value and every column fell back to its DEFAULT;
+  `execute-many('insert into t (d, i, s) values (?, ?, ?)', ...)` returned the
+  right row count while writing nothing. Both table-order and reordered
+  statements are now covered by `t/05-appender.rakutest`.
 
 ## 0.5.0 - 2026-10-27
 

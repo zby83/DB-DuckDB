@@ -2,7 +2,7 @@
 use lib 'lib';
 use DB::DuckDB;
 
-plan 23;
+plan 25;
 
 # ---------------------------------------------------------------- helpers
 sub count-rows($db, Str $table --> Int) {
@@ -105,4 +105,20 @@ sub count-rows($db, Str $table --> Int) {
     $a.insert-rows('t', ((1,), (2,)));
     is count-rows($a, 't'), 2, 'first session writes';
     is $a.session.in-transaction, False, 'and leaves no transaction open';
+}
+
+# ------------------------------------- reordered column list (regression)
+# `execute-many` takes the appender fast path for plain INSERTs; the column
+# order from the statement has to be mapped back onto table order.  Copying
+# the plan's index list without unpacking it used to append one nested list
+# per row, so every column silently landed on its DEFAULT.
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table ord (i integer, s varchar, d double)');
+    is $db.execute-many('insert into ord (d, i, s) values (?, ?, ?)',
+        ((1.0e0, 1, 'a'), (2.0e0, 2, 'b'))), 2,
+        'execute-many accepts a reordered column list';
+    is-deeply $db.query('select i, s, d from ord order by i').arrays.map(*.List).List,
+        ((1, 'a', 1.0e0), (2, 'b', 2.0e0)).List,
+        'reordered values land in the table columns, not on DEFAULT';
 }

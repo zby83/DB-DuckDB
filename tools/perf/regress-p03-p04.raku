@@ -123,14 +123,14 @@ check-deep $db.query('select i from fallback order by i').arrays.List,
 
 # ------------------------------------------------------- connection-level API
 my $conn = $db.session;
-$db.execute('create table via-conn (i integer, s varchar)');
-my $cap = $conn.appender('via-conn');
+$db.execute('create table via_conn (i integer, s varchar)');
+my $cap = $conn.appender('via_conn');
 $cap.append-row(1, 'x');
 $cap.close;
-ok $conn.insert-rows('via-conn', ((2, 'y'),)) == 1, 'Connection.insert-rows works';
-ok $conn.execute-many('insert into via-conn values (?, ?)', ((3, 'z'),)) == 1,
+ok $conn.insert-rows('via_conn', ((2, 'y'),)) == 1, 'Connection.insert-rows works';
+ok $conn.execute-many('insert into via_conn values (?, ?)', ((3, 'z'),)) == 1,
     'Connection.execute-many works';
-ok $db.query('select count(*) from via-conn').column(0)[0] == 3,
+ok $db.query('select count(*) from via_conn').column(0)[0] == 3,
     'driver and connection APIs share the same session';
 
 # ------------------------------------------------------- session options P0-4
@@ -144,13 +144,13 @@ my $tuned = DB::DuckDB.new(
     :preserve-insertion-order(False),
     :threads(2),
     :memory-limit('512MB'),
-    :session-options('enable-profiling' => False),
+    :session-options('enable_progress_bar' => False),
 );
 my %expected = $tuned.effective-session-options;
 ok %expected<preserve_insertion_order> == False, 'preserve_insertion_order=false is propagated';
 ok %expected<threads> == 2, 'threads is propagated';
 ok %expected<memory_limit> eq '512MB', 'memory_limit is propagated';
-ok %expected<enable-profiling> == False, 'extra SET options pass through';
+ok %expected<enable_progress_bar> == False, 'extra SET options pass through';
 
 $tuned.execute('create table st (i integer)');
 $tuned.insert-rows('st', ((1,), (2,)));
@@ -158,7 +158,9 @@ ok $tuned.query('select count(*) from st').column(0)[0] == 2,
     'a tuned session still reads and writes correctly';
 
 # the options really reached DuckDB, not just the Raku-side hash
-ok $tuned.query('select current_setting(?)', 'preserve_insertion_order').column(0)[0] eq 'false',
+# current_setting() hands back a real BOOLEAN for this setting, so compare on
+# `.Str.lc` instead of a bool/string mix that never matches.
+ok $tuned.query('select current_setting(?)', 'preserve_insertion_order').column(0)[0].Str.lc eq 'false',
     'engine reports preserve_insertion_order=false';
 ok $tuned.query('select current_setting(?)', 'threads').column(0)[0] eq '2',
     'engine reports threads=2';
@@ -177,7 +179,9 @@ ok $db.query('select current_setting(?)', 'threads').column(0)[0] eq '1',
     'set-session-option reaches an already-open session';
 
 # a table's columns are reported in order; an unknown table reports none
-check-deep $conn.table-columns('st'), ('i',), 'table-columns reports order';
+# `st` lives in $tuned's in-memory database, not in $db's -- ask the
+# connection that actually created it.
+check-deep $tuned.session.table-columns('st'), ('i',), 'table-columns reports order';
 check-deep $conn.table-columns('no-such-table'), (), 'unknown table yields no columns';
 
 done-testing;

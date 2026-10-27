@@ -340,10 +340,15 @@ class DB::DuckDB::Connection does DB::Connection
             }
         }
 
-        if @order.defined && @order.elems {
+        # NOTE: `@order` may arrive nested (`((1, 2, 0),)`) when the caller copied
+        # an itemized Hash slot; flatten one level so the index list is used as
+        # it was meant, not as a single positional index.
+        my @ord = @order.elems == 1 && @order[0] ~~ Positional ?? @order[0].List !! @order.List;
+
+        if @ord.elems {
             for @rows -> $row {
                 my @vals = row-values($row);
-                $ap.append-row(@order.map({ @vals[$_] }).List);
+                $ap.append-row(@ord.map({ @vals[$_] }).List);
             }
         }
         else {
@@ -496,7 +501,11 @@ class DB::DuckDB::Connection does DB::Connection
             my $ap = $appender-safe ?? self!try-appender($plan<table>) !! Any;
 
             if $ap.defined {
-                my @order = $plan<identity> ?? () !! $plan<order>;
+                # NOTE: `$plan<order>` comes back itemized (`$(1, 2, 0)`) because a
+                # Hash slot is a scalar container; copying it into @order without
+                # `.List` yields a one-element array holding the whole list, and
+                # every row then lands on DEFAULT.  `.List` unpacks it.
+                my @order = $plan<identity> ?? () !! $plan<order>.List;
                 $plan<identity>
                     ?? self!append-rows-via-appender($ap, @params)
                     !! self!append-rows-via-appender($ap, @params, @order);
