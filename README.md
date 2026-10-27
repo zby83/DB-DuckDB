@@ -2,12 +2,14 @@
 AIGC:
     Label: "1"
     ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: aed9bd2c2f3c6f83a54981e0ddb92ca2_8473260bcdfb11f18a50525400cd780f
-    ReservedCode1: cI0zLrooC0vi+C5ifCc68IcqjKSpNgmiECl40/R0n/HoaGE78G2vEUn3WHKk9qPOaYa5NIWyjYR7uFC7FWvWrNMitTXrYpA3S7aiLGYhjutk4Gjmo28xdwosX9UZ7IF9Xu6BbK+WEmeB6XuVKB2tnRLuedznInEisibatti24Ck1QHc/kZ/8MnJP2BE=
+    ProduceID: aed9bd2c2f3c6f83a54981e0ddb92ca2_724505c8d20d11f1a301525400cd780f
+    ReservedCode1: +vogNlngeEVl+qTqK/yJWEuRr0Yi3GbPewXpIrYdE7fphOtJMnw7Bsvdt0fRAAmI7Tk9PFbBoyB1GBgIvZfjx/8rz+wG3EERtW58s34+tFY/J6lRadSdGpNUTj3rfOxTRA+sj/4fssBIK4joEoBwBowmt4QJsLFB6ElGgCALccVYFkDCQjQ1lZ+f5fc=
     ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: aed9bd2c2f3c6f83a54981e0ddb92ca2_8473260bcdfb11f18a50525400cd780f
-    ReservedCode2: cI0zLrooC0vi+C5ifCc68IcqjKSpNgmiECl40/R0n/HoaGE78G2vEUn3WHKk9qPOaYa5NIWyjYR7uFC7FWvWrNMitTXrYpA3S7aiLGYhjutk4Gjmo28xdwosX9UZ7IF9Xu6BbK+WEmeB6XuVKB2tnRLuedznInEisibatti24Ck1QHc/kZ/8MnJP2BE=
+    PropagateID: aed9bd2c2f3c6f83a54981e0ddb92ca2_724505c8d20d11f1a301525400cd780f
+    ReservedCode2: +vogNlngeEVl+qTqK/yJWEuRr0Yi3GbPewXpIrYdE7fphOtJMnw7Bsvdt0fRAAmI7Tk9PFbBoyB1GBgIvZfjx/8rz+wG3EERtW58s34+tFY/J6lRadSdGpNUTj3rfOxTRA+sj/4fssBIK4joEoBwBowmt4QJsLFB6ElGgCALccVYFkDCQjQ1lZ+f5fc=
 ---
+
+
 
 
 
@@ -130,6 +132,61 @@ Or run straight from a checkout:
 raku -Ilib -e 'use DB::DuckDB; say DB::DuckDB.new.query("select version()").value'
 ```
 
+## Bulk writes
+
+Multi-row `INSERT` statements pay DuckDB's parser for every row. The appender API
+does not, and the driver exposes it at three levels:
+
+```raku
+my $db = DB::DuckDB.new;
+
+# 1. the low-level handle
+my $ap = $db.appender('measurements');
+$ap.append-row(1, 'x', 1.5);
+$ap.append-row([2, 'y', 2.5]);    # a single Positional is unpacked
+$ap.free;                         # flush + close; raises on a failed cast
+
+# 2. whole batches (transactional by default)
+$db.insert-rows('measurements', ((3, 'z', 3.5), (4, Any, 4.5)));
+
+# 3. reuse an existing INSERT statement
+$db.execute-many('insert into measurements values (?, ?, ?)',
+                 ((5, 'w', 5.5), (6, 'v', 6.5)));
+```
+
+`insert-rows` and `execute-many` wrap the load in a transaction, so a batch that
+fails halfway leaves nothing behind. When the caller already has a transaction
+open (an explicit `begin`), the batch joins it instead of opening its own and
+nothing is committed early:
+
+```raku
+$db.execute('begin');
+$db.execute('insert into measurements values (7, NULL, 7.5)');
+$db.insert-rows('measurements', ((8, 'u', 8.5),));   # joins the transaction
+$db.execute('rollback');                              # both rows are gone
+```
+
+`execute-many` only routes to the appender when the statement is a plain
+`INSERT INTO t [(cols)] VALUES (?...)`; anything else ( `ON CONFLICT`,
+`RETURNING`, expressions, sub-selects) runs as one prepared statement inside the
+same transaction.
+
+## Session options
+
+`threads`, `memory_limit` and `preserve_insertion_order` are pushed to every
+connection the driver opens, and can be changed on a live session:
+
+```raku
+my $db = DB::DuckDB.new(:threads(8), :memory-limit('2GB'),
+                        :preserve-insertion-order(False));
+
+$db.set-session-option('threads', 4);        # applied immediately
+```
+
+`preserve_insertion_order => False` is only sent when it is turned off: `True`
+is DuckDB's own default, so the driver stays out of the engine's way. Set any
+other option with `set-session-option`.
+
 ## Type mapping (DuckDB → Raku)
 
 | DuckDB type | Raku value |
@@ -210,5 +267,6 @@ raku -Ilib t/03-types.rakutest    # every 2.0 type vs. DuckDB's own text renderi
 ## License
 
 Artistic-2.0
+*（内容由AI生成，仅供参考）*
 *（内容由AI生成，仅供参考）*
 *（内容由AI生成，仅供参考）*

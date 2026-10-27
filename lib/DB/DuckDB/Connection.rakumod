@@ -3,17 +3,67 @@ use DB::DuckDB::Native;
 use DB::DuckDB::Error;
 use DB::DuckDB::Statement;
 use DB::DuckDB::Decoder;
+use DB::DuckDB::Appender;
 
 class DB::DuckDB::Connection does DB::Connection
 {
     has DuckDB-Database   $.database is required;
     has DuckDB-Connection $.handle   is required;
 
+    #| Session settings (`SET <name> = <value>`) applied as soon as the
+    #| connection is created.  Filled in by the driver from its constructor
+    #| options; see DB::DuckDB's `threads` / `memory-limit` /
+    #| `preserve-insertion-order`.
+    has %.session-options;
+
     has Bool $!closed = False;
+
+    #| Whether this connection currently sits inside an explicit transaction.
+    #| Tracked from the statements that go through `execute`, because DuckDB
+    #| has no C API to ask — and *probing* with a nested `BEGIN` is not an
+    #| option: DuckDB marks the running transaction as aborted as soon as it
+    #| refuses the nested one, which would poison the caller's work.
+    has Bool $!in-transaction = False;
+
+    # table name -> ordered column names, so the appender path can check that
+    # a positional INSERT really is in table order.
+    has %!table-columns;
 
     submethod TWEAK(--> Nil)
     {
         try self.sync-time-zone-offset;
+        self!apply-session-options;
+    }
+
+    # ------------------------------------------------------------- settings
+
+    #| Render a value the way DuckDB's `SET` parser expects it.
+    my sub sql-setting-value($value --> Str)
+    {
+        return $value.Str if $value ~~ Numeric && $value !~~ Bool;
+        return $value ?? 'true' !! 'false' if $value ~~ Bool;
+        "'" ~ $value.Str.subst("'", "''", :g) ~ "'";
+    }
+
+    method !apply-session-options(--> Nil)
+    {
+        return unless %!session-options.elems;
+        for %!session-options.sort(*.key) -> $pair {
+            next unless $pair.value.defined;
+            try self.set-session-option($pair.key, $pair.value);
+        }
+    }
+
+    #| Apply one DuckDB session/`SET` option on this connection, e.g.
+    #| `set-session-option('threads', 4)` or
+    #| `set-session-option('preserve_insertion_order', False)`.
+    method set-session-option(Str:D $name, $value --> Nil)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+        die DB::DuckDB::Error.new(message => "invalid session option name '{$name}'")
+            unless $name ~~ /^ <[A..Z a..z _]> <[A..Z a..z 0..9 _]>* $/;
+
+        self.execute("SET {$name} = {sql-setting-value($value)}", :finish(False));
     }
 
     #| TIMESTAMP_TZ arrives from the C API as plain UTC microseconds; the
@@ -103,6 +153,30 @@ class DB::DuckDB::Connection does DB::Connection
         $res;
     }
 
+    #| True while an explicit transaction opened through `execute` is active.
+    method in-transaction(--> Bool) { $!in-transaction }
+
+    #| Classify a statement as transaction control and keep `$!in-transaction`
+    #| in sync.  Only the leading keyword matters; `END TRANSACTION` is the
+    #| SQL-standard spelling of COMMIT.
+    my sub transaction-verb(Str:D $command --> Str)
+    {
+        my $sql = $command.trim.lc;
+        return 'begin'    if $sql.starts-with('begin') || $sql.starts-with('start transaction');
+        return 'commit'   if $sql.starts-with('commit') || $sql.starts-with('end transaction');
+        return 'rollback' if $sql.starts-with('rollback');
+        '';
+    }
+
+    method !note-transaction(Str:D $command --> Nil)
+    {
+        given transaction-verb($command) {
+            when 'begin'    { $!in-transaction = True }
+            when 'commit'   { $!in-transaction = False }
+            when 'rollback' { $!in-transaction = False }
+        }
+    }
+
     #| `DB`'s execute() contract is "how many rows were affected", while
     #| `DB::Connection.execute` would hand back a result set for statements
     #| like CREATE TABLE (DuckDB returns a one-column count for DDL).  So
@@ -129,6 +203,8 @@ class DB::DuckDB::Connection does DB::Connection
             my $changed = duckdb-rows-changed($raw).Int;
             duckdb-destroy-result($raw);
 
+            self!note-transaction($command);
+
             # Rendering of TIMESTAMP_TZ depends on the session zone, so the
             # cached offset has to follow any change to it.
             self.sync-time-zone-offset
@@ -139,6 +215,8 @@ class DB::DuckDB::Connection does DB::Connection
 
         my $res = $.prepare($command).execute(|@args, |%args, :finish(False));
 
+        self!note-transaction($command);
+
         if $res ~~ DB::DuckDB::Result {
             my $changed = $res.rows-changed;
             $res.free;
@@ -146,5 +224,289 @@ class DB::DuckDB::Connection does DB::Connection
         }
 
         $res.Int;
+    }
+
+    # ---------------------------------------------------- batch write paths
+
+    #| Open an appender on `$table`.  Values are appended in table column
+    #| order; see DB::DuckDB::Appender for the value mapping.
+    #|
+    #|     my $ap = $conn.appender('t');
+    #|     $ap.append-row(1, 'a');
+    #|     $ap.free;
+    method appender(Str:D $table, Str :$schema --> DB::DuckDB::Appender)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+        DB::DuckDB::Appender.open($!handle, $table, :$schema);
+    }
+
+    #| Column names of `$table`, in table order.  Cached per connection;
+    #| empty List when the table is unknown to DuckDB.
+    method table-columns(Str:D $table --> List)
+    {
+        # NOTE: `.List` on the cached value matters: returning the bare hash
+        # entry hands back a Scalar container, which a `--> List` method then
+        # coerces into a *one-element* list holding the whole column list.
+        return %!table-columns{$table}.List if %!table-columns{$table}:exists;
+
+        my $escaped = $table.subst("'", "''", :g);
+        my @names;
+        try {
+            @names = self.query("select name from pragma_table_info('{$escaped}')")
+                          .arrays.map(*.head.Str).List;
+        }
+        %!table-columns{$table} = @names.List if @names.elems;
+        return @names.List;
+    }
+
+    my sub row-width($row --> Int)
+    {
+        $row ~~ Positional && $row !~~ Blob ?? $row.elems !! 1;
+    }
+
+    my sub row-values($row --> List)
+    {
+        $row ~~ Positional && $row !~~ Blob ?? $row.list !! ($row,).List;
+    }
+
+    #| Run `&code` inside a transaction, but only if one can be started --
+    #| an appender load issued while the caller already has a transaction
+    #| open must not commit their work, so the caller's transaction is left
+    #| alone.
+    #|
+    #| The check is done on `$!in-transaction` rather than by trying a
+    #| `BEGIN` and swallowing the error: DuckDB *aborts* the running
+    #| transaction when it refuses a nested one, so probing would leave the
+    #| connection unusable for the rest of the caller's transaction.
+    method !atomically(&code)
+    {
+        my $own = !$!in-transaction;
+
+
+        if $own {
+            self.execute('BEGIN TRANSACTION', :finish(False));
+        }
+
+        my $result;
+        try {
+            $result = code();
+            self.execute('COMMIT', :finish(False)) if $own;
+
+            CATCH {
+                default {
+                    # ROLLBACK has to be attempted even when `$own` is false:
+                    # a failed statement aborts the surrounding transaction,
+                    # and DuckDB refuses everything else until it is rolled
+                    # back.  A caller-owned transaction is rolled back too --
+                    # it is already poisoned at this point.
+                    try {
+                        self.execute('ROLLBACK', :finish(False));
+                    }
+                    .rethrow;
+                }
+            }
+        }
+        $result;
+    }
+
+    #| Open an appender for `$table`, or return `Nil` when DuckDB refuses
+    #| (unknown table, no write permission, ...).  `$schema` is only forwarded
+    #| when the caller supplied one — passing an undefined value into
+    #| `Str :$schema` would fail the type check and silently turn every bulk
+    #| load into the slow fallback.
+    method !try-appender(Str $table, $schema?)
+    {
+        my $ap;
+        try {
+            $ap = $schema.defined
+                ?? DB::DuckDB::Appender.open($!handle, $table, :$schema)
+                !! DB::DuckDB::Appender.open($!handle, $table);
+        }
+        $ap;
+    }
+
+    method !append-rows-via-appender($ap, @rows, @order? --> Int)
+    {
+        # NOTE: the appender is closed from a CATCH, not from a LEAVE.  A
+        # LEAVE block runs only when the exception has already left this
+        # method, i.e. *after* the caller has rolled the transaction back --
+        # and closing the appender then flushes what it had buffered into a
+        # fresh transaction, so a failed batch would keep the rows that
+        # preceded the bad one.
+        CATCH {
+            default {
+                try $ap.free;
+                .rethrow;
+            }
+        }
+
+        if @order.defined && @order.elems {
+            for @rows -> $row {
+                my @vals = row-values($row);
+                $ap.append-row(@order.map({ @vals[$_] }).List);
+            }
+        }
+        else {
+            $ap.append-row(row-values($_)) for @rows;
+        }
+
+        $ap.free;
+        $ap.rows;
+    }
+
+    method !rows-via-appender(Str $table, $schema, @rows --> Int)
+    {
+        self!append-rows-via-appender(self!try-appender($table, $schema), @rows);
+    }
+
+    method !rows-via-statement(Str:D $sql, @rows --> Int)
+    {
+        my $sth = $.prepare($sql);
+        my $count = 0;
+        for @rows -> $row {
+            my $changed = $sth.execute(|row-values($row), :finish(False));
+            # An INSERT still comes back as a `Result` (DuckDB 2.0 reports a
+            # one-column "Count" result even for DML), so the affected-row
+            # count is either the numeric return value or `.rows-changed`.
+            if $changed ~~ Numeric {
+                $count += $changed.Int;
+            }
+            else {
+                $count += ($changed.?rows-changed // 0).Int;
+                try $changed.free;
+            }
+        }
+        $count;
+    }
+
+    method !rows-via-sql(Str $table, @rows, Int $width --> Int)
+    {
+        my $placeholders = ('?' xx $width).join(', ');
+        self!rows-via-statement("INSERT INTO {$table} VALUES ({$placeholders})", @rows);
+    }
+
+    #| Describe how a single-row positional INSERT maps onto the appender.
+    #| Returns an empty Hash when the statement is not appender-safe (no
+    #| column list and a width mismatch, a partial column list -- DEFAULT
+    #| would be lost --, duplicated names, unknown table).
+    method !insert-plan(Str:D $sql, Int $width --> Hash)
+    {
+        my $pattern = rx:i{ ^ \s* insert \s+ into \s+ (<-[\s(]>+) \s*
+                            [ \( (<-[()]>*) \) ]? \s*
+                            values \s* \( \s* \? \s* [ \, \s* \? \s* ]* \) \s* \;? \s* $ };
+        my $m = $sql.match($pattern) orelse return Hash;
+
+        my $table = $m[0].Str.subst(/^ '"' | '"' $/, '', :g);
+        my @table-cols = self.table-columns($table);
+        return Hash unless @table-cols.elems;
+
+        my $spec = $m[1];
+        my @order;
+
+        if $spec.defined && $spec.Str.trim.chars {
+            my @given = $spec.Str.split(',').map({
+                .trim.subst(/^ '"' | '"' $/, '', :g)
+            }).List;
+
+            # A partial column list would make the appender write NULL where
+            # SQL would have used the column DEFAULT, so those stay on the
+            # prepared-statement path.
+            return Hash unless @given.elems == $width;
+            return Hash unless @given.elems == @table-cols.elems;
+
+            my %pos;
+            my $i = 0;
+            %pos{$_} = $i++ for @given;
+
+            for @table-cols -> $col {
+                return Hash unless %pos{$col}:exists;
+                @order.push(%pos{$col});
+            }
+            return Hash unless @order.sort.List eqv (^@order.elems).List;
+        }
+        else {
+            return Hash unless $width == @table-cols.elems;
+            @order = (^@table-cols.elems).List;
+        }
+
+        # NOTE: an explicit `return` matters here — a bare trailing
+        # `{ ... }` is parsed as a Block, not as a Hash, and the caller would
+        # then silently fall back to the prepared-statement path.
+        my %plan =
+            :$table,
+            :order(@order.List),
+            :identity(@order.List eqv (^@order.elems).List);
+        return %plan;
+    }
+
+    #| Insert many rows through DuckDB's appender (falls back to a prepared
+    #| single-row INSERT when the appender cannot be used, e.g. the table
+    #| does not exist yet).  The whole load is wrapped in a transaction
+    #| unless `:!transaction`.
+    #|
+    #|     $conn.insert-rows('t', ((1, 'a'), (2, 'b')));
+    method insert-rows(Str:D $table, @rows, Str :$schema, Bool :$transaction = True --> Int)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+        return 0 unless @rows.elems;
+
+        my $width = row-width(@rows[0]);
+
+        # NOTE: the appender must be created *inside* the transaction.  DuckDB
+        # opens its own transaction when an appender is created, so a BEGIN
+        # issued afterwards is refused and silently ignored -- and a failing
+        # load would then keep whatever rows had already been flushed.
+        # NOTE: no `return` inside the closure below -- in Raku a `return` in
+        # a block returns from the enclosing *method*, which would skip the
+        # COMMIT issued by `!atomically` and leave the transaction open.
+        my $run = -> {
+            my $ap = self!try-appender($table, $schema);
+            $ap.defined
+                ?? self!append-rows-via-appender($ap, @rows)
+                !! self!rows-via-sql($table, @rows, $width);
+        };
+
+        return self!atomically($run) if $transaction;
+        $run();
+    }
+
+    #| Run the same single-row INSERT once per parameter set.  When the
+    #| statement is a plain `INSERT INTO t [(cols)] VALUES (?...)` the batch
+    #| is routed through the appender (identical rows, no SQL parsing);
+    #| anything else (ON CONFLICT, RETURNING, expressions, sub-selects) is
+    #| executed through one prepared statement inside a transaction.
+    #|
+    #|     $conn.execute-many('insert into t values (?, ?)', ((1, 'a'), (2, 'b')));
+    method execute-many(Str:D $sql, @params, Bool :$transaction = True --> Int)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+        return 0 unless @params.elems;
+
+        # NOTE: keep the plan in a scalar — `!insert-plan` returns the `Hash`
+        # *type object* when the statement is not appender-safe, and assigning
+        # that to a `%`-sigiled variable blows up on the first lookup.
+        my $plan = self!insert-plan($sql, row-width(@params[0]));
+
+        # As in `insert-rows`, the appender is opened by the transaction body:
+        # opening it earlier would leave the batch without a transaction.
+        # No `return` here either -- it would escape the method and skip the
+        # COMMIT.
+        my $run = -> {
+            my $appender-safe = $plan.defined && $plan.elems;
+            my $ap = $appender-safe ?? self!try-appender($plan<table>) !! Any;
+
+            if $ap.defined {
+                my @order = $plan<identity> ?? () !! $plan<order>;
+                $plan<identity>
+                    ?? self!append-rows-via-appender($ap, @params)
+                    !! self!append-rows-via-appender($ap, @params, @order);
+            }
+            else {
+                self!rows-via-statement($sql, @params);
+            }
+        };
+
+        return self!atomically($run) if $transaction;
+        $run();
     }
 }

@@ -15,6 +15,49 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.5.1 - 2026-10-27
+
+### Added
+
+* **`DB::DuckDB::Appender`** - a binding for `duckdb_appender_*`. Rows are
+  appended straight into the table's storage instead of going through the SQL
+  parser, and the value types are mapped the same way the parameter binder maps
+  them (`Bool`, `Int`, `Num`, `Rat`, `Str`, `Blob`, undefined -> `NULL`).
+* **`$db.insert-rows(Str $table, @rows)`** - the batch form. One appender, one
+  transaction, `UInt` back. Measured on this machine, 100k rows x 4 columns
+  (`bigint`, `double`, `varchar`, `boolean`) into an in-memory database:
+  **1.0-1.5 s versus 3.4-3.7 s** for 1000-row multi-value `INSERT` statements,
+  i.e. **2.5-3.3x** across runs. The remaining gap to the C API's own 0.33 s is
+  Raku-level dispatch and string marshalling per value.
+* **`$db.execute-many(Str $sql, @rows)`** - runs a prepared `INSERT` once per
+  row and routes plain `INSERT INTO t [(cols)] VALUES (?...)` statements through
+  the appender instead. `ON CONFLICT`, `RETURNING`, expressions and
+  sub-selectors keep the statement path.
+* **`$db.appender(Str $table)`** - the raw handle, for code that wants to
+  control row boundaries itself. An unfinished appender is flushed and closed by
+  its destructor, but an explicit `$ap.free` is what reports a failed cast.
+* **Session options** - `DB::DuckDB.new(:threads(8), :memory-limit('2GB'),
+  :preserve-insertion-order(False))` pushes them to every connection, and
+  `$db.set-session-option($name, $value)` changes them on a live session.
+  `preserve_insertion_order` is only sent when it is turned off, so the engine
+  default stays untouched otherwise.
+
+### Fixed
+
+* **`Appender` opens the transaction only when it has to.** The bulk paths check
+  the connection's real transaction state, so a batch issued inside a caller's
+  `begin` joins that transaction instead of nesting a second one and committing
+  the caller's work.
+* **A failed batch leaves no rows behind.** The appender is closed inside the
+  `CATCH` block, before the rollback, so buffered rows are not flushed into a
+  transaction that is about to be discarded. Verified by a regression test that
+  feeds a bad cast as the last row of a batch and expects an empty table.
+* **`execute-many` no longer leaks an open transaction.** A `return` inside the
+  `!atomically` callback skipped the `COMMIT`; the callback now yields a value
+  instead.
+* **`t/04-varchar-shim.rakutest`** had no `done-testing`, which turned the whole
+  suite's TAP plan into a failure even though every assertion passed.
+
 ## 0.5.0 - 2026-10-27
 
 ### Added

@@ -1,0 +1,108 @@
+﻿use Test;
+use lib 'lib';
+use DB::DuckDB;
+
+plan 23;
+
+# ---------------------------------------------------------------- helpers
+sub count-rows($db, Str $table --> Int) {
+    $db.query("select count(*) from $table").value.Int
+}
+
+# ------------------------------------------------------ insert-rows basics
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table t(i bigint, d double, s varchar, b boolean)');
+
+    is $db.insert-rows('t', ((1, 1.5, 'a', True), (2, Any, '中文', False), (3, 2.5, 'c', True))),
+        3, 'insert-rows reports the number of appended rows';
+    is count-rows($db, 't'), 3, 'all rows landed';
+    is $db.query('select sum(i) from t').value.Int, 6, 'integer column round-trips';
+    is $db.query('select count(*) from t where d is null').value.Int, 1, 'undef becomes NULL';
+    is $db.query(q{select s from t where i = 2}).value.Str, '中文', 'varchar round-trips';
+
+    is $db.insert-rows('t', ()), 0, 'empty row list is a no-op';
+    is count-rows($db, 't'), 3, 'no-op leaves the table untouched';
+}
+
+# ------------------------------------------- a failed batch leaves no rows
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table t(i bigint)');
+
+    throws-like { $db.insert-rows('t', ((1,), (2,), ('boom',))) },
+        DB::DuckDB::Error, 'type error surfaces';
+
+    is count-rows($db, 't'), 0, 'the whole batch is rolled back, not just the bad row';
+}
+
+# ------------------------------- a batch inside the caller's transaction
+# must not commit the caller's work
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table t(i bigint)');
+
+    $db.execute('begin');
+    $db.execute('insert into t values (1)');
+    $db.insert-rows('t', ((2,), (3,)));
+    is count-rows($db, 't'), 3, 'inner batch is visible in the open transaction';
+
+    $db.execute('rollback');
+    is count-rows($db, 't'), 0, 'caller rollback discards the inner batch too';
+}
+
+# ---------------------------------------------------------- execute-many
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table t(i bigint, s varchar)');
+
+    is $db.execute-many('insert into t values (?, ?)', ((1, 'a'), (2, 'b'), (3, Any))),
+        3, 'execute-many reports the row count';
+    is $db.query('select count(*) from t where s is null').value.Int, 1, 'NULL parameter binds as NULL';
+
+    throws-like { $db.execute-many('insert into nope values (?)', ((1,),)) },
+        DB::DuckDB::Error, 'a bad statement is reported';
+    is count-rows($db, 't'), 3, 'and does not disturb existing rows';
+}
+
+# ------------------------------------------------------ explicit appender
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table t(i bigint, s varchar)');
+    my $ap = $db.appender('t');
+    $ap.append-row(1, 'a');
+    $ap.append-row((2, 'b'));
+    $ap.free;
+
+    is count-rows($db, 't'), 2, 'explicit appender writes both rows';
+    is $db.query('select s from t where i = 2').value.Str, 'b', 'single-Positional form works';
+}
+
+# ------------------------------------------------------- session options
+{
+    my $db = DB::DuckDB.new(:threads(2));
+    is $db.query('select current_setting($s)', :s('threads')).value.Int, 2,
+        'threads reaches the connection';
+
+    $db.set-session-option('threads', 3);
+    is $db.query('select current_setting($s)', :s('threads')).value.Int, 3,
+        'set-session-option applies to the live session';
+
+    my $no-order = DB::DuckDB.new(:preserve-insertion-order(False));
+    is $no-order.query('select current_setting($s)', :s('preserve_insertion_order')).value.Str.lc,
+        'false', 'preserve_insertion_order=False is pushed down';
+
+    my $default = DB::DuckDB.new;
+    is $default.query('select current_setting($s)', :s('preserve_insertion_order')).value.Str.lc,
+        'true', 'DuckDB default is left alone';
+}
+
+# --------------------------------------- sessions stay independent
+{
+    my $a = DB::DuckDB.new;
+    my $b = DB::DuckDB.new;
+    $a.execute('create table t(i bigint)');
+    $a.insert-rows('t', ((1,), (2,)));
+    is count-rows($a, 't'), 2, 'first session writes';
+    is $a.session.in-transaction, False, 'and leaves no transaction open';
+}

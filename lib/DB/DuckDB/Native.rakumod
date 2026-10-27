@@ -228,6 +228,7 @@ class DuckDB-Prepared    is repr('CPointer') is export { }
 class DuckDB-Data-Chunk  is repr('CPointer') is export { }
 class DuckDB-Vector      is repr('CPointer') is export { }
 class DuckDB-Logical-Type is repr('CPointer') is export { }
+class DuckDB-Appender    is repr('CPointer') is export { }
 
 #========================================================================
 # duckdb_result (POD, out-parameter)
@@ -543,3 +544,60 @@ sub duckdb-union-type-member-name(DuckDB-Logical-Type $type, uint64 $index --> P
 
 sub duckdb-union-type-member-type(DuckDB-Logical-Type $type, uint64 $index --> DuckDB-Logical-Type)
     is native(&duckdb-lib) is symbol('duckdb_union_type_member_type') is export { }
+
+#========================================================================
+# Appender (bulk-load write path)
+#========================================================================
+# The appender is DuckDB's fast ingestion path: values are appended into
+# vectors directly instead of going through the SQL parser, and the rows
+# are buffered in the appender's own transaction.  It is ~19x faster than
+# multi-value INSERT for wide batches (see duckdb-perf-next-steps.md).
+#
+# `duckdb_appender_create` takes the schema as a `const char *` where a
+# NULL pointer means "the connection's default schema", so the parameter
+# is bound as a Pointer and callers pass `Pointer` (NULL) unless they want
+# an explicit schema.
+
+sub duckdb-appender-create(DuckDB-Connection $connection, Pointer $schema, Str $table, DuckDB-Appender $out is rw --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_appender_create') is export { }
+
+#| Error of the appender, or '' when it is healthy.  The string is owned by
+#| the appender and only valid until it is destroyed.
+sub duckdb-appender-error(DuckDB-Appender $appender --> Pointer)
+    is native(&duckdb-lib) is symbol('duckdb_appender_error') is export { }
+
+sub duckdb-appender-flush(DuckDB-Appender $appender --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_appender_flush') is export { }
+
+sub duckdb-appender-close(DuckDB-Appender $appender --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_appender_close') is export { }
+
+sub duckdb-appender-destroy(DuckDB-Appender $appender is rw --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_appender_destroy') is export { }
+
+sub duckdb-appender-end-row(DuckDB-Appender $appender --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_appender_end_row') is export { }
+
+sub duckdb-appender-column-count(DuckDB-Appender $appender --> uint64)
+    is native(&duckdb-lib) is symbol('duckdb_appender_column_count') is export { }
+
+sub duckdb-append-bool(DuckDB-Appender $appender, bool $value --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_append_bool') is export { }
+
+sub duckdb-append-int64(DuckDB-Appender $appender, int64 $value --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_append_int64') is export { }
+
+sub duckdb-append-double(DuckDB-Appender $appender, num64 $value --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_append_double') is export { }
+
+sub duckdb-append-varchar(DuckDB-Appender $appender, Str $value --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_append_varchar') is export { }
+
+sub duckdb-append-blob(DuckDB-Appender $appender, CArray[uint8] $data, uint64 $length --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_append_blob') is export { }
+
+sub duckdb-append-null(DuckDB-Appender $appender --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_append_null') is export { }
+
+sub duckdb-append-default(DuckDB-Appender $appender --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_append_default') is export { }
