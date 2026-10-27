@@ -115,3 +115,5 @@ else {
     skip 'no C compiler available, shim build skipped', 1;
     ok True, 'driver still works without the shim';
 }
+
+done-testing;

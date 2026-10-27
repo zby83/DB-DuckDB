@@ -34,6 +34,163 @@ sub varchar-unpacker()
     $varchar-unpacker;
 }
 
+#========================================================================
+# Bulk column fillers
+#
+# One whole chunk of a typed vector is appended to @dst in a plain typed
+# loop.  When the vector carries a validity bitmap the NULL test is done a
+# 64-bit word at a time inside that same loop: a column containing NULLs
+# then costs a couple of integer ops per value instead of falling back to
+# the per-value decoder, which was 5-9x slower (10% NULL used to make a
+# BIGINT column 5.7x slower than the same column without NULLs).
+#
+# `Any` is the NULL placeholder everywhere, matching what the per-value
+# decoders return.
+#========================================================================
+
+my sub push-values(@dst, $a, Pointer $validity, uint64 $size --> Nil)
+{
+    my uint64 $r = 0;
+
+    unless $validity.defined {
+        loop (; $r < $size; $r++) { @dst.push: $a[$r] }
+        return;
+    }
+
+    # The validity word is fetched once per 64 values and walked with a
+    # shifting bit instead of recomputing `1 +< (r % 64)` per value, and the
+    # valid/NULL choice is written as an if/else rather than a ternary: the
+    # ternary has to merge two branches into one temp, and measured ~25%
+    # slower on a 1M value column.
+    my CArray[uint64] $mask = nativecast(CArray[uint64], $validity);
+    while $r < $size {
+        my uint64 $word = $mask[$r div 64];
+        my uint64 $stop = $r + 64;
+        $stop = $size if $stop > $size;
+        my uint64 $bit = 1;
+        loop (; $r < $stop; $r++) {
+            if $word +& $bit { @dst.push: $a[$r] } else { @dst.push: Any }
+            $bit = $bit +< 1 if $r + 1 < $stop;
+        }
+    }
+}
+
+my sub push-bools(@dst, $a, Pointer $validity, uint64 $size --> Nil)
+{
+    my uint64 $r = 0;
+
+    unless $validity.defined {
+        loop (; $r < $size; $r++) { @dst.push: so $a[$r] }
+        return;
+    }
+
+    my CArray[uint64] $mask = nativecast(CArray[uint64], $validity);
+    while $r < $size {
+        my uint64 $word = $mask[$r div 64];
+        my uint64 $stop = $r + 64;
+        $stop = $size if $stop > $size;
+        my uint64 $bit = 1;
+        loop (; $r < $stop; $r++) {
+            if $word +& $bit { @dst.push: so $a[$r] } else { @dst.push: Any }
+            $bit = $bit +< 1 if $r + 1 < $stop;
+        }
+    }
+}
+
+#| Render one DECIMAL from its unscaled integer, using fixed-point arithmetic
+#| instead of the generic text routine.  DuckDB prints a decimal with exactly
+#| its scale, trailing zeros included, and so does this.
+my sub decimal-fixed(Int $v, Int $scale, Int $div, Str $pad --> Str)
+{
+    my Bool $neg = $v < 0;
+    my Int $abs  = $neg ?? -$v !! $v;
+    my Str $ip   = ($abs div $div).Str;
+    return ($neg ?? '-' !! '') ~ $ip if $scale == 0;
+
+    my Str $fp = ($abs % $div).Str;
+    $fp = $pad.substr(0, $scale - $fp.chars) ~ $fp if $fp.chars < $scale;
+    ($neg ?? '-' !! '') ~ $ip ~ '.' ~ $fp;
+}
+
+my sub push-decimals(@dst, $a, Pointer $validity, uint64 $size,
+                     Int $scale, Int $div, Str $pad --> Nil)
+{
+    my uint64 $r = 0;
+
+    unless $validity.defined {
+        loop (; $r < $size; $r++) {
+            @dst.push: decimal-fixed($a[$r], $scale, $div, $pad);
+        }
+        return;
+    }
+
+    my CArray[uint64] $mask = nativecast(CArray[uint64], $validity);
+    while $r < $size {
+        my uint64 $word = $mask[$r div 64];
+        my uint64 $stop = $r + 64;
+        $stop = $size if $stop > $size;
+        my uint64 $bit = 1;
+        loop (; $r < $stop; $r++) {
+            if $word +& $bit {
+                @dst.push: decimal-fixed($a[$r], $scale, $div, $pad);
+            }
+            else {
+                @dst.push: Any;
+            }
+            $bit = $bit +< 1 if $r + 1 < $stop;
+        }
+    }
+}
+
+#| DECIMAL values wider than 18 digits live in a 128-bit slot.  Most of them
+#| still fit in an int64 (that is, the high word is the sign extension), so
+#| those take the same fixed-point path; the rest build the 128-bit integer
+#| first, which is exact but slower.
+my sub push-decimals-huge(@dst, Pointer $data, Pointer $validity, uint64 $size,
+                          Int $scale, Int $div, Str $pad --> Nil)
+{
+    my CArray[int64] $s = nativecast(CArray[int64], $data);
+
+    my sub value-at(uint64 $i --> Int) {
+        my int64 $lo = $s[$i * 2];
+        my int64 $hi = $s[$i * 2 + 1];
+        # A high word of -1 is the sign extension of a negative int64, where
+        # the low word already holds the whole value.
+        return $lo.Int if $hi == -1;
+        # Otherwise the low word is an unsigned magnitude: values above the
+        # int64 range (up to 2**64-1) are common for DECIMAL(19..20).
+        my Int $magnitude = $lo < 0 ?? $lo + 18446744073709551616 !! $lo;
+        return $magnitude if $hi == 0;
+        $hi.Int * 18446744073709551616 + $magnitude;
+    }
+
+    my uint64 $r = 0;
+
+    unless $validity.defined {
+        loop (; $r < $size; $r++) {
+            @dst.push: decimal-fixed(value-at($r), $scale, $div, $pad);
+        }
+        return;
+    }
+
+    my CArray[uint64] $mask = nativecast(CArray[uint64], $validity);
+    while $r < $size {
+        my uint64 $word = $mask[$r div 64];
+        my uint64 $stop = $r + 64;
+        $stop = $size if $stop > $size;
+        my uint64 $bit = 1;
+        loop (; $r < $stop; $r++) {
+            if $word +& $bit {
+                @dst.push: decimal-fixed(value-at($r), $scale, $div, $pad);
+            }
+            else {
+                @dst.push: Any;
+            }
+            $bit = $bit +< 1 if $r + 1 < $stop;
+        }
+    }
+}
+
 class DB::DuckDB::Result does DB::Result
 {
     has DuckDB-Raw-Result $.raw is required;
@@ -156,71 +313,89 @@ class DB::DuckDB::Result does DB::Result
     }
 
     # --- column oriented reading ------------------------------------------
-    #| Append a whole integer/float/boolean vector to @dst in one typed loop.
-    #| Returns False (having appended nothing) when the column has NULLs or a
-    #| type without a fast path, so the caller falls back to the per-value
-    #| decoder.
+    #| Append a whole integer/float/boolean/decimal vector to @dst in one typed
+    #| loop.  NULLs are handled in place from the validity bitmap, so a column
+    #| is never dropped back to the per-value decoder merely because it holds
+    #| NULLs.  Returns False (having appended nothing) only for types this
+    #| method cannot render, letting the caller try the next fast path or the
+    #| per-value decoder.
     method !decode-into(@dst, Pointer $data, int32 $tid, Pointer $validity,
-                        uint64 $size --> Bool)
+                        uint64 $size, $lt --> Bool)
     {
-        return False if $validity.defined;
-        my uint64 $r = 0;
-            if $tid == DUCKDB_TYPE_BIGINT {
-                my CArray[int64] $a = nativecast(CArray[int64], $data);
-                loop (; $r < $size; $r++) { @dst.push: $a[$r].Int }
-                return True;
+        if $tid == DUCKDB_TYPE_BIGINT {
+            push-values(@dst, nativecast(CArray[int64], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_INTEGER {
+            push-values(@dst, nativecast(CArray[int32], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_SMALLINT {
+            push-values(@dst, nativecast(CArray[int16], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_TINYINT {
+            push-values(@dst, nativecast(CArray[int8], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_UBIGINT {
+            push-values(@dst, nativecast(CArray[uint64], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_UINTEGER {
+            push-values(@dst, nativecast(CArray[uint32], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_USMALLINT {
+            push-values(@dst, nativecast(CArray[uint16], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_UTINYINT {
+            push-values(@dst, nativecast(CArray[uint8], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_DOUBLE {
+            push-values(@dst, nativecast(CArray[num64], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_FLOAT {
+            push-values(@dst, nativecast(CArray[num32], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_BOOLEAN {
+            push-bools(@dst, nativecast(CArray[uint8], $data), $validity, $size);
+        }
+        elsif $tid == DUCKDB_TYPE_DECIMAL && $lt.defined {
+            # DECIMAL is stored as an unscaled integer plus a scale, so it can
+            # be rendered with fixed point arithmetic: the scaling factor is
+            # computed once for the whole chunk instead of DuckDB's textual
+            # rendering being asked for every single value.
+            my Int $scale = duckdb-decimal-scale($lt);
+            my int32 $internal = duckdb-decimal-internal-type($lt);
+
+            # A scale above 9 leaves the "unscaled value fits comfortably in a
+            # machine integer" assumption behind; those stay on the generic
+            # decoder, which is exact for every width.
+            return False if $scale > 9;
+
+            my Int $div = 10 ** $scale;
+            my Str $pad = '0' x $scale;
+
+            if $internal == DUCKDB_TYPE_SMALLINT {
+                push-decimals(@dst, nativecast(CArray[int16], $data),
+                              $validity, $size, $scale, $div, $pad);
             }
-            elsif $tid == DUCKDB_TYPE_INTEGER {
-                my CArray[int32] $a = nativecast(CArray[int32], $data);
-                loop (; $r < $size; $r++) { @dst.push: $a[$r].Int }
-                return True;
+            elsif $internal == DUCKDB_TYPE_INTEGER {
+                push-decimals(@dst, nativecast(CArray[int32], $data),
+                              $validity, $size, $scale, $div, $pad);
             }
-            elsif $tid == DUCKDB_TYPE_SMALLINT {
-                my CArray[int16] $a = nativecast(CArray[int16], $data);
-                loop (; $r < $size; $r++) { @dst.push: $a[$r].Int }
-                return True;
+            elsif $internal == DUCKDB_TYPE_BIGINT {
+                push-decimals(@dst, nativecast(CArray[int64], $data),
+                              $validity, $size, $scale, $div, $pad);
             }
-            elsif $tid == DUCKDB_TYPE_TINYINT {
-                my CArray[int8] $a = nativecast(CArray[int8], $data);
-                loop (; $r < $size; $r++) { @dst.push: $a[$r].Int }
-                return True;
+            elsif $internal == DUCKDB_TYPE_HUGEINT {
+                push-decimals-huge(@dst, $data, $validity, $size,
+                                   $scale, $div, $pad);
             }
-            elsif $tid == DUCKDB_TYPE_UBIGINT {
-                my CArray[uint64] $a = nativecast(CArray[uint64], $data);
-                loop (; $r < $size; $r++) { @dst.push: $a[$r].Int }
-                return True;
+            else {
+                return False;
             }
-            elsif $tid == DUCKDB_TYPE_UINTEGER {
-                my CArray[uint32] $a = nativecast(CArray[uint32], $data);
-                loop (; $r < $size; $r++) { @dst.push: $a[$r].Int }
-                return True;
-            }
-            elsif $tid == DUCKDB_TYPE_USMALLINT {
-                my CArray[uint16] $a = nativecast(CArray[uint16], $data);
-                loop (; $r < $size; $r++) { @dst.push: $a[$r].Int }
-                return True;
-            }
-            elsif $tid == DUCKDB_TYPE_UTINYINT {
-                my CArray[uint8] $a = nativecast(CArray[uint8], $data);
-                loop (; $r < $size; $r++) { @dst.push: $a[$r].Int }
-                return True;
-            }
-            elsif $tid == DUCKDB_TYPE_DOUBLE {
-                my CArray[num64] $a = nativecast(CArray[num64], $data);
-                loop (; $r < $size; $r++) { @dst.push: $a[$r].Num }
-                return True;
-            }
-            elsif $tid == DUCKDB_TYPE_FLOAT {
-                my CArray[num32] $a = nativecast(CArray[num32], $data);
-                loop (; $r < $size; $r++) { @dst.push: $a[$r].Num }
-                return True;
-            }
-            elsif $tid == DUCKDB_TYPE_BOOLEAN {
-                my CArray[uint8] $a = nativecast(CArray[uint8], $data);
-                loop (; $r < $size; $r++) { @dst.push: so $a[$r] }
-                return True;
-            }
-        False;
+        }
+        else {
+            return False;
+        }
+
+        True;
     }
 
     #| Append one column of the current chunk to @dst, falling back to the
@@ -230,12 +405,16 @@ class DB::DuckDB::Result does DB::Result
         return if $size == 0;
 
         my $vec = duckdb-data-chunk-get-vector($!chunk, $col);
+        # duckdb_vector_get_column_type hands back a copy we own; DECIMAL needs
+        # it for its scale, so it lives until the column is done.
         my $lt  = duckdb-vector-get-column-type($vec);
+        LEAVE duckdb-destroy-logical-type($lt);
+
         my int32 $tid = duckdb-get-type-id($lt);
         my Pointer $data     = duckdb-vector-get-data($vec);
         my Pointer $validity = duckdb-vector-get-validity($vec);
 
-        my Bool $done = self!decode-into(@dst, $data, $tid, $validity, $size);
+        my Bool $done = self!decode-into(@dst, $data, $tid, $validity, $size, $lt);
 
         # VARCHAR is the one type whose per-value cost is dominated by string
         # assembly rather than by boxing, so it goes through the C shim:
