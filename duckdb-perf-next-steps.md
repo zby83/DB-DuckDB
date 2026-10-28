@@ -174,6 +174,17 @@ worker 之间不共享任何容器。列数少于 worker 数时改为把单列�
 
 - `SELECT 1` 级别的 0.09 ms 固定成本属 DuckDB 内部，绑定层无解；点查密集场景用 IN 列表批量化更有效。
 
+### P3 写入
+
+**9. 列类型驱动 filler（原计划：`append_data_chunk` 整块提交）** ✅ 已实现（0.6.2），但**走的不是 chunk 路线**
+原计划是把每列攒成连续 buffer 后一次 `duckdb_append_data_chunk`。实测发现更省事的一步就够：
+写入的真正开销不在 FFI 次数，而在 Raku 侧的逐值 `given/when` 分派（每个值一次多分派 + 一次 `check-rc` 子调用）。
+改成「建 appender 时读一次列类型（`duckdb_appender_column_type`），每列生成一个只调对应 `duckdb_append_*` 的闭包，
+返回码内联比较」之后，同样的 4 列写入从 ~9–12 µs/行降到 ~3–4 µs/行（3×），已低于原定 8–12 µs 目标。
+
+结论：**先做类型特化，再谈 chunk 拼装**。剩余差距（~3 µs vs 裸 FFI 的 1.3 µs）在 Raku 每行的循环/分派开销里，
+继续往下压需要 `MVM` 级手段或 C shim（把整批行一次性传给 C，由 C 侧填 chunk），目前收益不抵复杂度。
+
 ---
 
 ## 五、"不用 DB role、自己做 API"的评估

@@ -15,6 +15,43 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.6.2 - 2026-10-28
+
+### Added
+
+* **`Appender.append-rows(@rows)`** - bulk write path for the C appender. The
+  target table's column types are read once (`duckdb_appender_column_type`,
+  newly bound) and each column gets a filler that calls the matching
+  `duckdb_append_*` directly, with the return code compared inline instead of
+  through a Raku sub call. `integer` / `float` / `text` / `boolean` columns are
+  specialised; `DECIMAL`, temporal, `BLOB` and nested columns keep the generic
+  per-value type dispatch so exactness is preserved. `insert-rows` and
+  `execute-many` were switched over to it, so both get the win without any API
+  change.
+
+### Performance
+
+* `insert-rows`, 100k rows x 4 columns (best-of-four, same machine, one mode
+  per process because Raku GC noise swings single runs by 2-3x): **~9-12 us ->
+  ~3-4 us per row**, i.e. roughly 3x. Writing the rows with an explicit
+  `append-row` loop still costs ~10 us/row - use `append-rows` (or
+  `insert-rows`) for bulk loads.
+
+### Fixed
+
+* A row shorter than the table used to be appended as a single value
+  (`for $vals` iterated the scalar holding the row once), so DuckDB tried to
+  cast the row's string form - `Could not convert string '2 x' to INT64` - and
+  the batch failed. Short rows now go through the general path and leave the
+  missing columns on their `DEFAULT`.
+
+### Tests
+
+* `t/05-appender.rakutest` +5 assertions (30 total) - short rows through
+  `append-rows` / `insert-rows`, `DEFAULT` on the missing columns, and an
+  integer wider than `int64` (`2**80`) surviving the specialised filler as an
+  exact `HUGEINT`.
+
 ## 0.6.1 - 2026-10-28
 
 ### Added

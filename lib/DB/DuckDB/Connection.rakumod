@@ -354,7 +354,10 @@ class DB::DuckDB::Connection does DB::Connection
             }
         }
         else {
-            $ap.append-row(row-values($_)) for @rows;
+            # Hand the whole batch over: `append-rows` resolves the column
+            # types once and writes every value through a specialised
+            # filler, which is far cheaper than one `append-row` per row.
+            $ap.append-rows(@rows);
         }
 
         $ap.free;

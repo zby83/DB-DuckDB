@@ -2,7 +2,7 @@
 use lib 'lib';
 use DB::DuckDB;
 
-plan 25;
+plan 30;
 
 # ---------------------------------------------------------------- helpers
 sub count-rows($db, Str $table --> Int) {
@@ -105,6 +105,41 @@ sub count-rows($db, Str $table --> Int) {
     $a.insert-rows('t', ((1,), (2,)));
     is count-rows($a, 't'), 2, 'first session writes';
     is $a.session.in-transaction, False, 'and leaves no transaction open';
+}
+
+# ------------------------------------- short rows through the batch writer
+# The specialised writer iterated `for $vals` where `$vals` was a scalar
+# holding the row: that loop runs once over the row as a whole, so a short
+# row was appended as a single value and DuckDB tried to cast its string
+# form to the first column type.
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table sh (i bigint, s varchar, d double default 1.5)');
+
+    my $ap = $db.appender('sh');
+    is $ap.append-rows(((1, 'a'), (2, 'b', 9.5), (3,))), 3,
+        'append-rows accepts rows shorter than the table';
+    $ap.free;
+
+    is $db.query('select count(*) from sh where s is null').value.Int, 1,
+        'a short row leaves the missing columns on their DEFAULT';
+    is $db.query('select sum(i) from sh').value.Int, 6,
+        'and every supplied value lands in its own column';
+
+    is $db.insert-rows('sh', ((4, 'd'),)), 1,
+        'insert-rows takes the same short-row path';
+}
+
+# ------------------------------- integers wider than int64 stay exact
+# The specialised integer filler sends anything outside int64 through the
+# varchar path so DuckDB widens it to HUGEINT instead of wrapping it.
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table hw (h hugeint)');
+    my $big = 2 ** 80;
+    $db.insert-rows('hw', (($big,),));
+    is $db.query('select h from hw').value.Str, $big.Str,
+        'a 2**80 value round-trips through the filler';
 }
 
 # ------------------------------------- reordered column list (regression)

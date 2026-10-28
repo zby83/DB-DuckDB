@@ -599,6 +599,12 @@ sub duckdb-appender-end-row(DuckDB-Appender $appender --> int32)
 sub duckdb-appender-column-count(DuckDB-Appender $appender --> uint64)
     is native(&duckdb-lib) is symbol('duckdb_appender_column_count') is export { }
 
+#| Logical type of column `$col-idx` of the target table.  The handle is
+#| owned by the caller: destroy it with `duckdb-destroy-logical-type` once
+#| the type id has been read.
+sub duckdb-appender-column-type(DuckDB-Appender $appender, uint64 $col-idx --> DuckDB-Logical-Type)
+    is native(&duckdb-lib) is symbol('duckdb_appender_column_type') is export { }
+
 sub duckdb-append-bool(DuckDB-Appender $appender, bool $value --> int32)
     is native(&duckdb-lib) is symbol('duckdb_append_bool') is export { }
 
