@@ -1,4 +1,4 @@
-use NativeCall;
+﻿use NativeCall;
 use DB::Statement;
 use DB::DuckDB::Native;
 use DB::DuckDB::Error;
@@ -59,7 +59,7 @@ class DB::DuckDB::Statement does DB::Statement
         }
     }
 
-    method execute(Bool :$finish, *@args, *%args)
+    method execute(Bool :$finish, Bool :$stream = False, *@args, *%args)
     {
         die DB::DuckDB::Error.new(message => 'statement has already been freed')
             unless $!alive;
@@ -85,7 +85,9 @@ class DB::DuckDB::Statement does DB::Statement
             }
         }
 
-        my $rc = duckdb-execute-prepared($!stmt, $res);
+        my $rc = $stream
+            ?? duckdb-execute-prepared-streaming($!stmt, $res)
+            !! duckdb-execute-prepared($!stmt, $res);
         if $rc != DuckDBSuccess {
             my $msg = take-cstr(duckdb-result-error($res));
             duckdb-destroy-result($res);
@@ -98,6 +100,7 @@ class DB::DuckDB::Statement does DB::Statement
             return DB::DuckDB::Result.new(
                 :sth(self),
                 :finish(so $finish),
+                :streaming($stream.Bool),
                 :raw($res),
             );
         }

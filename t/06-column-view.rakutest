@@ -1,0 +1,101 @@
+use Test;
+use lib 'lib';
+use DB::DuckDB;
+
+# column-views() must answer exactly the same values as the established
+# column-arrays() path, across every numeric and non-numeric type the driver
+# knows, plus the edge shapes (0 rows, 1 chunk, NULLs, unicode, wide decimals,
+# hugeint).
+
+my $db   = DB::DuckDB.new;
+my $conn = $db.connect;
+
+$conn.execute(q:to/SQL/);
+CREATE TABLE wide AS
+SELECT
+    (i % 2 = 0)                                     AS b,
+    (i % 100)::TINYINT                              AS ti,
+    (i % 30000)::SMALLINT                           AS si,
+    i::INTEGER                                      AS ii,
+    (i * 3)::BIGINT                                 AS bi,
+    (i::HUGEINT * 1000000000000)                    AS hi,
+    (i % 250)::UTINYINT                             AS uti,
+    (i % 60000)::USMALLINT                          AS usi,
+    (i * 7)::UINTEGER                               AS ui,
+    i::UBIGINT                                      AS ubi,
+    (i * 1.5)::FLOAT                                AS fl,
+    (i * 0.25)::DOUBLE                              AS dbl,
+    (i * 1.234)::DECIMAL(18,3)                      AS dec3,
+    (i * 1234)::DECIMAL(38,6)                       AS dec6,
+    CASE WHEN i % 11 = 0 THEN NULL ELSE ('v' || i::VARCHAR) END AS vs,
+    ('中文列' || (i % 5)::VARCHAR)                  AS cn,
+    DATE '2020-01-01' + i::INTEGER                  AS d,
+    TIMESTAMP '2020-01-01 00:00:00' + (i * 60)::INTEGER * INTERVAL 1 SECOND AS ts,
+    CASE WHEN i % 13 = 0 OR i % 17 = 0 THEN NULL ELSE (i * 11)::BIGINT END AS nul,
+    CASE WHEN i % 19 = 0 THEN NULL ELSE (i * 0.5)::DOUBLE END AS nulnum
+FROM range(0, 5000) r(i)
+SQL
+
+my $sql = 'SELECT * FROM wide ORDER BY bi';
+
+sub collect(Str $mode) {
+    my $r = $conn.query($sql);
+    return $r.column-arrays if $mode eq 'arrays';
+    return $r.column-views.map(*.to-list).List;
+}
+
+my @arr  = collect('arrays');
+my @view = collect('views');
+
+is @arr.elems, @view.elems, 'same column count';
+is @arr[0].elems, @view[0].elems, 'same row count (multi chunk)';
+
+my @names = <b ti si ii bi hi uti usi ui ubi fl dbl dec3 dec6 vs cn d ts nul nulnum>;
+
+for ^@arr.elems -> int $c {
+    my @a = @arr[$c].List;
+    my @v = @view[$c].List;
+    my @diff = (^@a).grep({ !(@a[$_] eqv @v[$_]) });
+    is @diff.elems, 0, "col {$c} ({@names[$c]}) matches array path"
+        or diag "first diffs: " ~ @diff.[^3].map({ "row $_: {@a[$_].raku} vs {@v[$_].raku}" }).join(' | ');
+}
+
+# NULL shape: everything NULL where expected, defined elsewhere
+my $nv = collect('views');
+is $nv[18].grep({ !.defined }).elems,
+   (^5000).grep({ $_ % 13 == 0 || $_ % 17 == 0 }).elems,
+   'NULL count in numeric column preserved';
+
+# single chunk, no NULLs at all
+$conn.execute('CREATE TABLE small AS SELECT i::BIGINT AS a, (i*0.5)::DOUBLE AS b FROM range(0,100) r(i)');
+is $conn.query('SELECT a, b FROM small ORDER BY a').column-views[0].to-list.List, (^100).List,
+   'single chunk bigint';
+is $conn.query('SELECT a, b FROM small ORDER BY a').column-views[1].to-list.List, (^100).map(* * 0.5).List,
+   'single chunk double';
+
+# zero rows
+my $empty = $conn.query('SELECT a, b FROM small WHERE 1=0');
+my @ev = $empty.column-views;
+is @ev.elems, 2, 'zero-row result still yields columns';
+is @ev[0].elems, 0, 'zero-row column has no values';
+is @ev[0].to-list.elems, 0, 'zero-row to-list empty';
+
+# aggregates must agree with the array path
+my $r = $conn.query('SELECT bi, dbl, dec3, nul, nulnum FROM wide');
+my @v = $r.column-views;
+is @v[0].sum,   @arr[4].grep(*.defined).sum,      'sum of bigint view';
+is @v[1].sum,   @arr[11].grep(*.defined).sum,     'sum of double view';
+is @v[2].min,   @arr[12].grep(*.defined).min,     'min of decimal view';
+is @v[3].min,   @arr[18].grep(*.defined).min,     'min skips NULLs';
+is @v[4].max,   @arr[19].grep(*.defined).max,     'max skips NULLs';
+is @v[0].count, @arr[4].grep(*.defined).elems,    'count skips NULLs';
+
+# repeated column-views on a consumed result must not corrupt anything
+my $again = $conn.query('SELECT bi FROM wide');
+$again.column-views;
+throws-like { $again.column-views }, X::AdHoc, 'second read refused', message => rx/first\s+reader/;
+
+# a materialised (non-streaming) view is never expired
+is $again.is-streaming, False, 'plain result is not streaming';
+
+done-testing;

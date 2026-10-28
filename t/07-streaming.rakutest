@@ -1,0 +1,104 @@
+use Test;
+use lib 'lib';
+use DB::DuckDB;
+
+# Streaming API: Result.chunks hands out one DuckDB data chunk at a time.
+# Covered here: chunk shape, chunk values against the materialised path,
+# zero-row results, the boxed row helpers, and -- most important -- that a
+# chunk dies as soon as the driver recycles its memory.
+
+my $db   = DB::DuckDB.new;
+my $conn = $db.connect;
+
+$conn.execute('CREATE TABLE s (b BIGINT, d DOUBLE, v VARCHAR, nul BIGINT, dec3 DECIMAL(18,3))');
+$conn.execute(q:to/SQL/);
+    INSERT INTO s
+    SELECT i,
+           i * 1.5,
+           'v' || (i % 97) || repeat('x', i % 11),
+           CASE WHEN i % 5 = 0 THEN NULL ELSE i * 3 END,
+           (i * 1234)::DECIMAL(18,3)
+    FROM range(0, 5000) t(i)
+SQL
+
+my $sql = 'SELECT b, d, v, nul, dec3 FROM s ORDER BY b';
+
+# --- materialised reference
+my $mat = $conn.query($sql);
+my @mat = $mat.column-arrays;
+$mat.finish;
+
+# --- streaming
+my $str = $conn.query($sql, :stream);
+ok $str.is-streaming, 'result reports streaming mode';
+
+my @got-cols = ([], [], [], [], []);
+my @sizes;
+my $nchunks = 0;
+for $str.chunks -> $chunk {
+    $nchunks++;
+    @sizes.push: $chunk.size;
+    is $chunk.column-count, 5, "chunk $nchunks has 5 columns";
+    for ^5 -> $c {
+        my $view = $chunk.column-view($c);
+        is $view.elems, $chunk.size, "chunk $nchunks col $c elems match chunk size";
+        @got-cols[$c].append: $view.to-list;
+    }
+}
+
+# DuckDB batches a result into vectors of DEFAULT_VECTOR_CAPACITY (2048) rows:
+# 5000 rows arrive as 2048 + 2048 + 904.
+is $nchunks, 3, '5000 rows arrive in 3 vectors';
+is-deeply @sizes.List, (2048, 2048, 904), 'chunk sizes follow the 2048-row vector capacity';
+ok @sizes.sum == 5000, 'chunk sizes add up to 5000';
+is-deeply @got-cols.List, @mat.List, 'streamed values match column-arrays';
+
+# --- zero rows
+my $empty = $conn.query('SELECT 1 AS x FROM range(0,0)', :stream);
+my $seen = 0;
+for $empty.chunks { $seen++ }
+is $seen, 0, 'empty streaming result yields no chunks';
+$empty.finish;
+
+# --- row wrapper on a chunk, and chunk lifetime
+# NB: a bare 2.5 literal is DECIMAL(2,1) in DuckDB, not DOUBLE; cast it so the
+# float path is the one under test.
+my $one = $conn.query('SELECT 1 AS a, 2.5::DOUBLE AS b, 2.5 AS dec', :stream);
+my $first = $one.chunks.head;
+is $first.size, 1, 'single row chunk size';
+ok $first.is-valid, 'freshly pulled chunk is valid';
+is-deeply $first.row(0), [1, 2.5e0, "2.5"], 'chunk.row boxes values';
+is-deeply $first.to-rows.List, ([1, 2.5e0, "2.5"],), 'chunk.to-rows boxes every row';
+is-deeply $first.column-view(1).to-list, (2.5e0,), 'chunk column view reads doubles as Num';
+is-deeply $first.column-view(2).to-list, ("2.5",), 'chunk column view keeps DECIMAL as text';
+$one.finish;
+nok $first.is-valid, 'chunk is expired once its result is freed';
+dies-ok { $first.row(0) }, 'reading an expired chunk dies instead of returning stale memory';
+
+# --- a chunk expires when the next one is pulled
+my $r4 = $conn.query($sql, :stream);
+my $iter = $r4.chunks.iterator;
+my $c1 = $iter.pull-one;
+ok $c1.is-valid, 'first streamed chunk starts out valid';
+my $c2 = $iter.pull-one;
+nok $c1.is-valid, 'previous chunk is expired as soon as the next one is pulled';
+ok $c2.is-valid, 'current chunk is valid';
+dies-ok { $c1.column-view(0).int64(0) }, 'view of an expired chunk dies';
+# the stream was abandoned mid-way, so release it before reusing the connection
+$r4.finish;
+
+# --- the connection is usable again once the stream is finished
+is $conn.query('SELECT count(*) FROM s').value.Int, 5000, 'connection reusable after finish';
+
+# --- second consumption refused
+my $r2 = $conn.query($sql, :stream);
+ok $r2.chunks.head.is-valid, 'stream opened for the reuse check';
+$r2.finish;
+dies-ok { $r2.chunks }, 'chunks after finish dies';
+
+# --- plain results are unaffected by the streaming bookkeeping
+my $plain = $conn.query('SELECT 1 AS x');
+is $plain.is-streaming, False, 'plain result is not streaming';
+is $plain.value, 1, 'plain result still reads normally';
+
+done-testing;

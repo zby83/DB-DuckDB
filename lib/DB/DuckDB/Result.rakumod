@@ -1,6 +1,9 @@
 use DB::Result;
 use DB::DuckDB::Native;
 use DB::DuckDB::Decoder;
+use DB::DuckDB::ColumnView;
+use DB::DuckDB::Chunk;
+use DB::DuckDB::Error;
 use NativeCall;
 use nqp;
 
@@ -212,6 +215,13 @@ class DB::DuckDB::Result does DB::Result
     has uint64 $!chunk-size = 0;
     has uint64 $!chunk-pos  = 0;
     has Bool $!chunk-done = False;
+    # Streaming results hand each chunk to the caller instead of keeping the
+    # whole result materialised.
+    has Bool $!streaming = False;
+
+    # The most recently handed out streaming chunk, so freeing the result can
+    # expire it: the chunk pointers die with the result's buffers.
+    has $!live-chunk;
 
     # Optional per-chunk column cache.  Only the column oriented readers
     # (arrays-fast/column/columns) fill it; row() and arrays() keep the
@@ -228,11 +238,13 @@ class DB::DuckDB::Result does DB::Result
     submethod BUILD(DuckDB-Raw-Result :$raw!,
                     :$sth,
                     Bool :$finish,
+                    Bool :$streaming = False,
                     Int :$count)
     {
         $!raw     = $raw;
         $!sth     = $sth;
         $!finish  = $finish;
+        $!streaming = $streaming;
         $!count   = $count // duckdb-row-count($!raw).Int;
         $!columns = duckdb-column-count($!raw).Int;
         $!rows-changed = duckdb-rows-changed($!raw).Int;
@@ -253,6 +265,20 @@ class DB::DuckDB::Result does DB::Result
     method column-types(--> List) { @!column-types.List }
 
     #| Pull the next non-empty chunk and rebuild the per-column readers.
+    #| (Re)build the per-value decoders for the chunk in $!chunk.
+    method !prepare-decoders(--> Nil)
+    {
+        @!decoders = ();
+        for ^$!columns -> $col {
+            my $vec = duckdb-data-chunk-get-vector($!chunk, $col);
+            # The vector owns its logical type: duckdb_vector_get_column_type
+            # returns a copy that we must destroy ourselves.
+            my $lt = duckdb-vector-get-column-type($vec);
+            @!decoders.push: build-decoder($vec, $lt);
+            duckdb-destroy-logical-type($lt);
+        }
+    }
+
     method !next-chunk(--> Bool)
     {
         return False if $!chunk-done;
@@ -261,7 +287,9 @@ class DB::DuckDB::Result does DB::Result
             if $!chunk.defined && $!chunk.Bool;
         $!chunk = DuckDB-Data-Chunk;
 
-        my $next = duckdb-fetch-chunk($!raw);
+        my $next = $!streaming
+            ?? duckdb-stream-fetch-chunk($!raw)
+            !! duckdb-fetch-chunk($!raw);
 
         unless $next.defined && $next.Bool {
             $!chunk-done = True;
@@ -276,15 +304,7 @@ class DB::DuckDB::Result does DB::Result
         $!chunk-pos  = 0;
         $!col-buf-ready = False;
 
-        @!decoders = ();
-        for ^$!columns -> $col {
-            my $vec = duckdb-data-chunk-get-vector($!chunk, $col);
-            # The vector owns its logical type: duckdb_vector_get_column_type
-            # returns a copy that we must destroy ourselves.
-            my $lt = duckdb-vector-get-column-type($vec);
-            @!decoders.push: build-decoder($vec, $lt);
-            duckdb-destroy-logical-type($lt);
-        }
+        self!prepare-decoders;
 
         # DuckDB may hand out an empty chunk mid-stream; skip it.
         $!chunk-size > 0 || self!next-chunk;
@@ -562,6 +582,84 @@ class DB::DuckDB::Result does DB::Result
     #| All remaining values of one column as a single Array.  Skips the
     #| per-row Array allocation: an order of magnitude faster than arrays()
     #| when only one column is needed.
+    #| True when this result was executed in streaming mode, i.e. rows are
+    #| only available through .chunks (row-wise readers see an empty result
+    #| because no row count exists up front).
+    method is-streaming(--> Bool) { $!streaming }
+
+    #| Streaming iteration: each element is one data chunk of up to 2048 rows.
+    #| The first chunk is available as soon as the engine produces it, and the
+    #| driver never holds more than one chunk at a time, so peak memory stays
+    #| flat regardless of result size.
+    #|
+    #| A chunk is invalidated when the next element is pulled -- consume it
+    #| inside the loop body.
+    method chunks(--> Seq)
+    {
+        die DB::DuckDB::Error.new(message => 'result has already been freed')
+            unless $!alive;
+
+        gather {
+            my $prev;
+            loop {
+                # The engine recycles the chunk buffer as soon as we pull the
+                # next one, so the previous handle has to die now -- otherwise
+                # a caller that kept it reads whatever replaced it.
+                $prev.expire if $prev.defined;
+
+                last unless self!next-chunk;
+
+                my uint64 $size = $!chunk-size;
+                my @views;
+
+                for ^$!columns -> int $col {
+                    my $vec = duckdb-data-chunk-get-vector($!chunk, $col);
+                    my $lt  = duckdb-vector-get-column-type($vec);
+                    LEAVE duckdb-destroy-logical-type($lt);
+
+                    my int32 $tid = duckdb-get-type-id($lt);
+                    my Int $width = raw-width($tid);
+                    # DECIMAL carries a scale, so it keeps the decoded path.
+                    my Bool $raw = (raw-type($tid) && $width > 0
+                                    && $tid != DUCKDB_TYPE_DECIMAL).Bool;
+                    my Int $scale = $tid == DUCKDB_TYPE_DECIMAL
+                        ?? duckdb-decimal-scale($lt)
+                        !! 0;
+
+                    my @boxed;
+                    self!append-column(@boxed, $col, $size) unless $raw;
+
+                    @views.push: DB::DuckDB::ColumnView.new(
+                        index  => $col,
+                        elems  => $size.Int,
+                        tid    => $tid,
+                        type   => type-name($tid),
+                        width  => ($raw ?? $width !! 0),
+                        scale  => $scale,
+                        result => self,
+                        raw    => $raw,
+                        bases  => (0,).List,
+                        rows   => ($size.Int,).List,
+                        data   => (duckdb-vector-get-data($vec),).List,
+                        valid  => (duckdb-vector-get-validity($vec),).List,
+                        boxed  => @boxed.List,
+                    );
+                }
+
+                $prev = DB::DuckDB::Chunk.new(
+                    :size($size.Int),
+                    :result(self),
+                    :views(@views),
+                );
+                $!live-chunk = $prev;
+                take $prev;
+            }
+
+            $!chunk-done = True;
+            $!cursor     = $!count;
+        }
+    }
+
     method column(Int $idx --> Array)
     {
         die "column index $idx out of range" if $idx < 0 || $idx >= $!columns;
@@ -579,6 +677,140 @@ class DB::DuckDB::Result does DB::Result
         for ^$!columns { @cols.push: [] }
         self!drain-into(@cols) if $!columns > 0;
         @cols.List;
+    }
+
+    #| One column as a zero-copy view over this result's chunk vectors.
+    method column-view(Int $idx --> DB::DuckDB::ColumnView)
+    {
+        die "column index $idx out of range" if $idx < 0 || $idx >= $!columns;
+        self.column-views[$idx];
+    }
+
+    #| Every column as a ColumnView.  Numeric columns are read straight out
+    #| of the chunk vectors -- no per-value objects -- while every other
+    #| type is decoded once into an Array and wrapped.  Like column-arrays()
+    #| this consumes the whole result, so call it before any other reader.
+    method column-views(--> List)
+    {
+        die "result is not alive" unless $!alive;
+        die "column-views must be the first reader on this result"
+            if $!cursor > 0 || $!chunk-pos > 0;
+
+        my int $ncols = $!columns;
+
+        if %*ENV<DB_DUCKDB_NO_COLUMN_VIEW> {
+            my @arrs = self.column-arrays;
+            my @v;
+            for ^$ncols -> int $c {
+                @v.push: DB::DuckDB::ColumnView.from-list(
+                    index => $c, values => @arrs[$c],
+                    tid => @!column-types[$c],
+                    type => type-name(@!column-types[$c]), result => self);
+            }
+            return @v.List;
+        }
+
+        my uint64 $nchunks = duckdb-result-chunk-count($!raw);
+        my @segs;
+        my @meta;
+        my @boxed;
+        for ^$ncols { @segs.push: []; @meta.push: Mu; @boxed.push: Mu }
+
+        my uint64 $base = 0;
+
+        for ^$nchunks -> uint64 $ci {
+            my $chunk = duckdb-result-get-chunk($!raw, $ci);
+            last unless $chunk.defined && $chunk.Bool;
+
+            my uint64 $size = duckdb-data-chunk-get-size($chunk);
+            next if $size == 0;
+
+            for ^$ncols -> int $col {
+                my $vec = duckdb-data-chunk-get-vector($chunk, $col);
+
+                unless @meta[$col].defined {
+                    my $lt = duckdb-vector-get-column-type($vec);
+                    my int32 $tid = duckdb-get-type-id($lt);
+                    my Int $width = 0;
+                    my Int $scale = 0;
+                    my Bool $raw = raw-type($tid);
+                    if $tid == DUCKDB_TYPE_DECIMAL {
+                        my int32 $it = duckdb-decimal-internal-type($lt);
+                        $width = raw-width($it);
+                        $scale = duckdb-decimal-scale($lt);
+                    }
+                    elsif $raw {
+                        $width = raw-width($tid);
+                    }
+                    duckdb-destroy-logical-type($lt);
+                    @meta[$col] = %( :$tid, :$width, :$scale,
+                                     raw => ($raw && $width > 0) );
+                }
+
+                my %m = @meta[$col];
+
+                if %m<raw> {
+                    @segs[$col].push: %(
+                        base  => $base,
+                        rows  => $size,
+                        data  => duckdb-vector-get-data($vec),
+                        valid => duckdb-vector-get-validity($vec),
+                    );
+                }
+                else {
+                    @boxed[$col] = [] unless @boxed[$col].defined;
+                    my @dst := @boxed[$col];
+                    # Decode through the same path column-arrays() uses, so a
+                    # VARCHAR column gets the string shim instead of one
+                    # duckdb_value_* call per row.
+                    $!chunk      = $chunk;
+                    $!chunk-size = $size;
+                    self!prepare-decoders;
+                    self!append-column(@dst, $col, $size);
+                }
+            }
+
+            $base += $size;
+        }
+
+        my @views;
+        for ^$ncols -> int $col {
+            # A zero-row result never pushes a chunk, so the per-column meta
+            # was never filled in: derive it from the result's column types.
+            unless @meta[$col].defined {
+                my int32 $tid = @!column-types[$col];
+                my Bool $r = (raw-type($tid) && raw-width($tid) > 0
+                              && $tid != DUCKDB_TYPE_DECIMAL).Bool;
+                @meta[$col] = %( tid    => $tid,
+                                 width  => ($r ?? raw-width($tid) !! 0),
+                                 scale  => 0,
+                                 raw    => $r );
+            }
+            my %m = @meta[$col];
+            my @s  = @segs[$col].List;
+            @views.push: DB::DuckDB::ColumnView.new(
+                index  => $col,
+                elems  => $base.Int,
+                tid    => %m<tid>,
+                type   => type-name(%m<tid>),
+                width  => %m<width>,
+                scale  => %m<scale>,
+                result => self,
+                raw    => %m<raw>,
+                bases  => @s.map({ $_<base>  }).List,
+                rows   => @s.map({ $_<rows>  }).List,
+                data   => @s.map({ $_<data>  }).List,
+                valid  => @s.map({ $_<valid> }).List,
+                boxed  => (@boxed[$col].defined ?? @boxed[$col] !! ()),
+            );
+        }
+
+        $!cursor     = $base.Int;
+        $!chunk-done = True;
+        $!chunk-size = 0;
+        $!chunk-pos  = 0;
+
+        @views.List;
     }
 
     #| Assemble the whole next chunk into @!hash-buf via nqp::hash.
@@ -653,6 +885,13 @@ class DB::DuckDB::Result does DB::Result
     {
         return unless $!alive;
         $!alive = False;
+
+        # A chunk still held by the caller points into buffers that are about
+        # to go away, so expire it rather than let it read freed memory.
+        if $!live-chunk.defined {
+            $!live-chunk.expire;
+            $!live-chunk = Nil;
+        }
 
         duckdb-destroy-data-chunk($!chunk)
             if $!chunk.defined && $!chunk.Bool;

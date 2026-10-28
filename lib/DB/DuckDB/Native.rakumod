@@ -367,10 +367,22 @@ sub duckdb-result-error(DuckDB-Raw-Result $result --> Pointer)
 sub duckdb-result-chunk-count(DuckDB-Raw-Result $result --> uint64)
     is native(&result-api-lib) is symbol(bridge-symbol('duckdb_result_chunk_count')) is export { }
 
+#| Fetch chunk `idx` for reading only.  The returned chunk belongs to the
+#| result: do not destroy it, and do not use it after the result is freed.
+#| Unlike duckdb_fetch_chunk this leaves the result's own cursor alone.
+sub duckdb-result-get-chunk(DuckDB-Raw-Result $result, uint64 $idx --> DuckDB-Data-Chunk)
+    is native(&result-api-lib) is symbol(bridge-symbol('duckdb_result_get_chunk')) is export { }
+
 #| Pull the next data chunk out of the result; a null chunk means "done".
 #| `duckdb_result` is passed by value here.
 sub duckdb-fetch-chunk(DuckDB-Raw-Result $result --> DuckDB-Data-Chunk)
     is native(&result-api-lib) is symbol(bridge-symbol('duckdb_fetch_chunk')) is export { }
+
+#| Pull the next chunk out of a *streaming* result.  Unlike the materialised
+#| path the chunk is owned by the caller and must be destroyed with
+#| duckdb-destroy-data-chunk once its data has been consumed.
+sub duckdb-stream-fetch-chunk(DuckDB-Raw-Result $result --> DuckDB-Data-Chunk)
+    is native(&result-api-lib) is symbol(bridge-symbol('duckdb_stream_fetch_chunk')) is export { }
 
 sub duckdb-data-chunk-get-size(DuckDB-Data-Chunk $chunk --> uint64)
     is native(&duckdb-lib) is symbol('duckdb_data_chunk_get_size') is export { }
@@ -466,6 +478,12 @@ sub duckdb-bind-null(DuckDB-Prepared $prepared, uint64 $idx --> int32)
 
 sub duckdb-execute-prepared(DuckDB-Prepared $prepared, DuckDB-Raw-Result $out is rw --> int32)
     is native(&duckdb-lib) is symbol('duckdb_execute_prepared') is export { }
+
+#| Execute a prepared statement in streaming mode: rows become available one
+#| chunk at a time, so the first chunk arrives long before the query has
+#| finished and peak memory stays flat.
+sub duckdb-execute-prepared-streaming(DuckDB-Prepared $prepared, DuckDB-Raw-Result $out is rw --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_execute_prepared_streaming') is export { }
 
 sub duckdb-prepared-statement-column-count(DuckDB-Prepared $prepared --> uint64)
     is native(&duckdb-lib) is symbol('duckdb_prepared_statement_column_count') is export { }

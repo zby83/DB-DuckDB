@@ -28,3 +28,18 @@ DUCKDB_C_API duckdb_data_chunk dbd_fetch_chunk_p(duckdb_result *result)
 {
     return duckdb_fetch_chunk(*result);
 }
+
+/* Borrowed access: the chunk stays owned by the result, so the caller must
+ * not destroy it -- that is what makes zero-copy column views safe. */
+DUCKDB_C_API duckdb_data_chunk dbd_result_get_chunk_p(duckdb_result *result,
+                                                      idx_t chunk_index)
+{
+    return duckdb_result_get_chunk(*result, chunk_index);
+}
+
+/* Streaming results hand the chunk to the caller, who must destroy it --
+ * the opposite of duckdb_result_get_chunk. */
+DUCKDB_C_API duckdb_data_chunk dbd_stream_fetch_chunk_p(duckdb_result *result)
+{
+    return duckdb_stream_fetch_chunk(*result);
+}

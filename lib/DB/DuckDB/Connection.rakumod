@@ -1,4 +1,4 @@
-use DB::Connection;
+﻿use DB::Connection;
 use DB::DuckDB::Native;
 use DB::DuckDB::Error;
 use DB::DuckDB::Statement;
@@ -20,7 +20,7 @@ class DB::DuckDB::Connection does DB::Connection
 
     #| Whether this connection currently sits inside an explicit transaction.
     #| Tracked from the statements that go through `execute`, because DuckDB
-    #| has no C API to ask — and *probing* with a nested `BEGIN` is not an
+    #| has no C API to ask 鈥?and *probing* with a nested `BEGIN` is not an
     #| option: DuckDB marks the running transaction as aborted as soon as it
     #| refuses the nested one, which would poison the caller's work.
     has Bool $!in-transaction = False;
@@ -138,11 +138,13 @@ class DB::DuckDB::Connection does DB::Connection
     #| `DB.query` hands its connection straight back without returning it to
     #| the pool, so the connection travels with the result: it is released
     #| only after the rows have been drained.
-    method query(Str:D $query, Bool :$finish, Bool :$nocache, *@args, *%args)
+    method query(Str:D $query, Bool :$finish, Bool :$nocache, Bool :$stream = False,
+                 *@args, *%args)
     {
         die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
 
-        my $res = $.prepare($query, :$nocache).execute(|@args, |%args, :finish(False));
+        my $res = $.prepare($query, :$nocache)
+                     .execute(|@args, |%args, :finish(False), :stream($stream));
 
         if $res ~~ DB::DuckDB::Result {
             $res.attach-connection(self) if $finish;
@@ -311,7 +313,7 @@ class DB::DuckDB::Connection does DB::Connection
 
     #| Open an appender for `$table`, or return `Nil` when DuckDB refuses
     #| (unknown table, no write permission, ...).  `$schema` is only forwarded
-    #| when the caller supplied one — passing an undefined value into
+    #| when the caller supplied one 鈥?passing an undefined value into
     #| `Str :$schema` would fail the type check and silently turn every bulk
     #| load into the slow fallback.
     method !try-appender(Str $table, $schema?)
@@ -434,7 +436,7 @@ class DB::DuckDB::Connection does DB::Connection
             @order = (^@table-cols.elems).List;
         }
 
-        # NOTE: an explicit `return` matters here — a bare trailing
+        # NOTE: an explicit `return` matters here 鈥?a bare trailing
         # `{ ... }` is parsed as a Block, not as a Hash, and the caller would
         # then silently fall back to the prepared-statement path.
         my %plan =
@@ -487,7 +489,7 @@ class DB::DuckDB::Connection does DB::Connection
         die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
         return 0 unless @params.elems;
 
-        # NOTE: keep the plan in a scalar — `!insert-plan` returns the `Hash`
+        # NOTE: keep the plan in a scalar 鈥?`!insert-plan` returns the `Hash`
         # *type object* when the statement is not appender-safe, and assigning
         # that to a `%`-sigiled variable blows up on the first lookup.
         my $plan = self!insert-plan($sql, row-width(@params[0]));

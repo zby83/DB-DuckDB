@@ -187,6 +187,67 @@ $db.set-session-option('threads', 4);        # applied immediately
 is DuckDB's own default, so the driver stays out of the engine's way. Set any
 other option with `set-session-option`.
 
+## Zero-boxing column views
+
+`column()` always builds a plain `Array` and boxes every value into a Raku
+scalar. When you only want to scan or aggregate a column, `column-view` keeps
+DuckDB's own vector buffer and reads through it in place:
+
+```raku
+my $r = $conn.query('SELECT id, amount, note FROM sales');
+my $ids = $r.column-view(0);
+
+say $ids.type;      # BIGINT
+say $ids.elems;     # 5000
+say $ids.int64(0);  # no Mu allocation per value
+say $ids.sum;       # walks the raw buffer, skips NULLs
+say $ids.min;       # same
+say $ids.count;     # non-NULL values
+say $ids.to-list;   # List, built with a typed loop (fastest full read)
+say $ids.slice(0, 100);   # a narrower view, no copy
+```
+
+`int64` / `num64` / `is-null` / `sum` / `min` / `max` / `count` / `mean` /
+`slice` work on the numeric types without boxing. `at($i)` returns a proper
+Raku value for every type, but for `VARCHAR`, dates, wide `DECIMAL` and nested
+types it goes through the same decoder the boxed path uses, so `to-list` is the
+better choice there. `$r.column-views` returns all columns at once.
+
+The view borrows the result's memory: it is only valid while `$r` is alive, and
+reading it after `$result.finish` raises.
+
+## Streaming results
+
+By default a result is materialised -- DuckDB runs the query to completion
+before the first row is available. `:stream` keeps the query pulling row
+batches on demand:
+
+```raku
+my $r = $conn.query('SELECT * FROM huge', :stream);
+
+$r.is-streaming;         # True
+
+for $r.chunks -> $chunk {
+    # $chunk.size         -- rows in this vector (<= 2048, the last one shorter)
+    # $chunk.column-count
+    my $view = $chunk.column-view(0);
+    ... $view.sum ...
+    my @row  = $chunk.row(0);      # boxed values, for the odd row
+    my @rows = $chunk.to-rows;     # boxed, for small chunks
+}
+```
+
+**A chunk is valid only until the next one is pulled.** DuckDB recycles the
+vector, so the driver expires the previous chunk (and every view it handed out)
+before fetching the next one; any read through a stale chunk or view raises
+instead of returning another row's data. That is the trade-off for not copying:
+consume inside the loop body and let the chunk go.
+
+Measured on this machine, 1M rows x 3 columns (`bigint`, `double`, `varchar`):
+first usable chunk after **12 ms**, versus **5.8 s** to materialise the whole
+result through `column-arrays`; summing the `bigint` column while streaming
+takes 3.9 s and agrees exactly with `SELECT sum(a)`.
+
 ## Type mapping (DuckDB → Raku)
 
 | DuckDB type | Raku value |
@@ -262,7 +323,13 @@ raku -Ilib t/01-basic.rakutest    # types, placeholders, transactions, errors
 raku -Ilib t/02-file.rakutest     # file database, multiple connections, reopen
 raku -Ilib t/03-types.rakutest    # every 2.0 type vs. DuckDB's own text rendering,
                                   # NULLs, chunked results, session time zone, uuid
+raku -Ilib t/04-varchar-shim.rakutest   # the VARCHAR shim, including its fallbacks
+raku -Ilib t/05-appender.rakutest       # appender, insert-rows, type mapping
+raku -Ilib t/06-column-view.rakutest    # column-views vs column-arrays, all types
+raku -Ilib t/07-streaming.rakutest      # chunks, 2048-row vectors, chunk lifetime
 ```
+
+No `prove` harness is required -- each file is a standalone `Test` script.
 
 ## License
 

@@ -15,6 +15,56 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.6.0 - 2026-10-28
+
+### Added
+
+* **`DB::DuckDB::ColumnView`** - a column handle that never boxes a value on
+  the way in. It keeps the vector's data pointer and validity bitmap as they
+  are, so `int64` / `num64` / `is-null` read straight out of DuckDB's buffers,
+  and `to-list` walks them with a typed loop instead of going through `Mu`.
+  `at` falls back to the boxed path for the types that have no scalar view
+  (`VARCHAR`, dates, wide `DECIMAL`, nested types). `sum` / `min` / `max` /
+  `count` / `mean` run over the raw buffers and skip NULLs; `slice` returns a
+  narrower view. Reached through `$result.column-view($i)` and
+  `$result.column-views`.
+* **Streaming results.** `$conn.query($sql, :stream)` (and
+  `$stmt.execute(:stream)`) switches the result over to
+  `duckdb_execute_prepared_streaming` + `duckdb_stream_fetch_chunk`, and
+  `$result.chunks` hands out one `DB::DuckDB::Chunk` at a time. A chunk is one
+  DuckDB vector (2048 rows, the last one short), exposes `size`,
+  `column-count`, `column-view($i)`, `row($i)` and `to-rows`, and keeps only
+  the current vector in memory -- 1M rows x 3 columns take 12 ms to the first
+  usable chunk instead of 5.8 s to the last one.
+* `DB::DuckDB::Chunk` documents and enforces its own lifetime: a chunk dies
+  the moment the next one is pulled, and the views handed out by it die with
+  it. Reading a stale view raises instead of returning whatever now lives at
+  that address, which is what the old code did silently.
+* `Result.is-streaming`.
+
+### Changed
+
+* `chunks` expires the previous chunk before pulling the next one, and `free`
+  expires and drops the chunk it still holds, so a `Result` can no longer be
+  freed under a live view.
+* `Statement.execute` and `Connection.query` default `:stream` to `False`.
+  Without the default, an omitted `:stream` passed the `Bool` *type object*
+  down to `Result`, which then reported an undefined `is-streaming` and made
+  the streaming branch depend on how the value happened to be used.
+
+### Tests
+
+* `t/06-column-view.rakutest` (36 assertions) - `column-views` against
+  `column-arrays` for all 20 columns of a 5000-row table covering every
+  numeric width, `VARCHAR`, unicode, `DATE`, `TIMESTAMP`, `HUGEINT` and
+  `DECIMAL(38,6)`, plus NULL counts, a single-chunk table, a zero-row result,
+  the aggregates, and the "second read is refused" rule.
+* `t/07-streaming.rakutest` (41 assertions) - chunk sizes follow the 2048-row
+  vector capacity (2048/2048/904 for 5000 rows), streamed values equal the
+  materialised ones, zero-row streams yield no chunks, `row` / `to-rows`
+  box correctly, and both expiry paths (`next chunk pulled`, `result freed`)
+  raise on use.
+
 ## 0.5.1 - 2026-10-27
 
 ### Added
