@@ -15,6 +15,42 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.6.7 - 2026-10-28
+
+### Changed
+
+* **`column-arrays(:parallel)` splits by column weight instead of evenly.** A result with
+  two columns where one is a VARCHAR (`SELECT id, s`) is lopsided: a VARCHAR value costs
+  about four times what a BIGINT costs to decode, so the old rule ("one worker per column,
+  split every column the same number of times") let the cheap column finish early and left
+  its worker idle while the expensive one ran on. Spans are now `ceil(nt * w / Σw)` per
+  column, with weights VARCHAR 4 / nested 3 / DECIMAL·HUGEINT 2 / else 1; plain numeric
+  columns stay whole unless they are the only column. On 200k rows of `BIGINT + VARCHAR(40)`
+  with 20 interleaved rounds: `deg=4` went from 0.92–0.93× (slower than serial) to
+  1.29–1.32×, `deg=2` unchanged at 1.20–1.38×.
+* **Streaming results prefetch the next chunk.** `chunks` used to take turns with the
+  engine: fetch, decode, fetch. A worker thread now pulls the next chunk while the caller
+  decodes the current one, with two slots (never a deeper queue) and a token channel to
+  keep at most two chunks alive. Measured 1.06–1.13× on a decode-bound scan and 1.03–1.18×
+  on an engine-bound streaming aggregation; time to first chunk is unchanged, RSS plateau
+  +17 MB. `DB_DUCKDB_NO_PREFETCH=1` restores the one-at-a-time path.
+
+### Fixed
+
+* **Span stitching died above 65535 elements.** `@col.append: |@parts[$k]` flattens the span
+  into arguments, so any lopsided split whose span crossed 65535 values raised "Too many
+  arguments". Now spliced in place.
+* **A prefetch worker is joined before the result is destroyed.** `free` stops the worker,
+  awaits it and destroys anything still queued before calling `duckdb_destroy_result`;
+  a stream abandoned after one chunk would otherwise read a freed result.
+
+### Tests
+
+* `t/08-parallel.rakutest` +4: lopsided BIGINT+VARCHAR at 2/3/4/8 workers, compared value by
+  value against the serial path.
+* `t/07-streaming.rakutest` +9: prefetched and one-at-a-time streams agree, streams abandoned
+  mid-way and streams dropped after one chunk leave the connection usable.
+
 ## 0.6.6 - 2026-10-28
 
 ### Added

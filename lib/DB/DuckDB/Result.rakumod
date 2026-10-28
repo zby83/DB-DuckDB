@@ -305,6 +305,17 @@ class DB::DuckDB::Result does DB::Result
     # expire it: the chunk pointers die with the result's buffers.
     has $!live-chunk;
 
+    # Double buffer for streaming results.  While the caller decodes the
+    # chunk it holds, a worker thread is already pulling the next one out of
+    # the engine, so query execution and Raku-side decoding overlap instead
+    # of taking turns.  Two slots, not a deeper queue: a chunk is ~235 KB and
+    # decoding one costs several times what fetching it does, so more slots
+    # would only add memory and latency to the first row.
+    has Channel $!pre-ch;
+    has Channel $!pre-free;
+    has $!pre-worker;
+    has Bool $!pre-on = False;
+
     # Chunks fetched by column-views() that stay alive for lazy decoding.
     # duckdb_result_get_chunk hands ownership to the caller, so they have to
     # be destroyed by hand -- leaking them costs ~235 KB per 2048-row chunk.
@@ -366,17 +377,141 @@ class DB::DuckDB::Result does DB::Result
         }
     }
 
+    #| Start the streaming prefetch worker unless it is already running.
+    #| DB_DUCKDB_NO_PREFETCH=1 turns the double buffer off.
+    method !prefetch-start(--> Nil)
+    {
+        return if $!pre-on || !$!streaming;
+        return if %*ENV<DB_DUCKDB_NO_PREFETCH>;
+
+        my Channel $ch   = Channel.new;
+        my Channel $free = Channel.new;
+        # Two slots: the chunk the caller holds and the one being fetched.
+        $free.send: True for ^2;
+
+        $!pre-ch   = $ch;
+        $!pre-free = $free;
+        $!pre-on   = True;
+
+        my $raw := $!raw;
+        $!pre-worker = start {
+            loop {
+                # A slot only frees up when the consumer has dropped the
+                # chunk that was in it, so at most two chunks are alive.
+                # A closed channel throws on receive in this Rakudo, so a
+                # stop while parked here has to be caught, not awaited.
+                my $slot;
+                my Bool $parked = True;
+                try {
+                    $slot = $free.receive;
+                    CATCH { default { $parked = False } }
+                }
+                last unless $parked;
+                last unless $slot.defined;
+
+                my $chunk = duckdb-stream-fetch-chunk($raw);
+                my Bool $more = ($chunk.defined && $chunk.Bool).Bool;
+                my $item = $more
+                    ?? ($chunk, duckdb-data-chunk-get-size($chunk))
+                    !! Nil;
+
+                my Bool $ok = True;
+                try {
+                    $ch.send: $item;
+                    CATCH { default { $ok = False } }
+                }
+                last unless $ok;
+                last unless $more;
+            }
+            # Closing wakes a consumer that is still waiting, and turns any
+            # later send into an error instead of a block.
+            try { $ch.close }
+            True;
+        };
+    }
+
+    #| Hand a slot back to the prefetch worker, if it is running.
+    method !prefetch-release(--> Nil)
+    {
+        with $!pre-free { try { .send: True } }
+    }
+
+    #| Next prefetched chunk, or Mu at the end of the stream.
+    method !prefetch-take(--> Mu)
+    {
+        loop {
+            my $item;
+            my Bool $got = True;
+            try {
+                $item = $!pre-ch.receive;
+                CATCH { default { $got = False } }
+            }
+            return Mu unless $got;
+            return Mu unless $item.defined;
+            my $chunk = $item[0];
+            my uint64 $size = $item[1];
+            return $chunk if $size > 0;
+            # DuckDB may hand out an empty chunk mid-stream; drop it now and
+            # carry on, returning its slot.
+            duckdb-destroy-data-chunk($chunk) if $chunk.defined && $chunk.Bool;
+            self!prefetch-release;
+        }
+    }
+
+    #| Stop the worker and destroy whatever it had queued.  Must run before
+    #| the raw result is destroyed: the worker reads from it.
+    method !prefetch-stop(--> Nil)
+    {
+        return unless $!pre-on;
+        $!pre-on = False;
+
+        my $ch   = $!pre-ch;
+        my $free = $!pre-free;
+        my $w    = $!pre-worker;
+        $!pre-ch     = Nil;
+        $!pre-free   = Nil;
+        $!pre-worker = Nil;
+
+        # Closing the slot channel wakes a worker parked on a slot; closing
+        # the queue only matters if the worker is mid-send.
+        try { $free.close } if $free.defined;
+        try { $ch.close }   if $ch.defined;
+        await $w if $w.defined;
+
+        if $ch.defined {
+            loop {
+                my $item = $ch.poll;
+                last unless $item.defined;
+                my $c = $item[0];
+                duckdb-destroy-data-chunk($c) if $c.defined && $c.Bool;
+            }
+        }
+    }
+
     method !next-chunk(--> Bool)
     {
         return False if $!chunk-done;
 
-        duckdb-destroy-data-chunk($!chunk)
-            if $!chunk.defined && $!chunk.Bool;
+        if $!chunk.defined && $!chunk.Bool {
+            duckdb-destroy-data-chunk($!chunk);
+            # The slot the dead chunk sat in is free, so a worker parked on
+            # it can start the next fetch right away.
+            self!prefetch-release;
+        }
         $!chunk = DuckDB-Data-Chunk;
 
-        my $next = $!streaming
-            ?? duckdb-stream-fetch-chunk($!raw)
-            !! duckdb-fetch-chunk($!raw);
+        my $next;
+        if $!streaming {
+            self!prefetch-start;
+            # Only used when the worker refused to start (env switch) -- the
+            # fallback keeps the old one-chunk-at-a-time behaviour.
+            $next = $!pre-on
+                ?? self!prefetch-take
+                !! duckdb-stream-fetch-chunk($!raw);
+        }
+        else {
+            $next = duckdb-fetch-chunk($!raw);
+        }
 
         unless $next.defined && $next.Bool {
             $!chunk-done = True;
@@ -796,10 +931,12 @@ class DB::DuckDB::Result does DB::Result
     #| The work is cut into (column, chunk-span) tasks: a worker takes one
     #| column over a contiguous run of chunks and writes straight into that
     #| column's preallocated array, so nothing is shared between workers.
-    #| When a result has fewer columns than workers the chunks of a single
-    #| column are split across workers instead, and the per-span arrays are
-    #| stitched back in chunk order -- values stay in row order and the
-    #| result is identical to the serial one.
+    #| When a result has fewer columns than workers -- or one column costs
+    #| far more than the others, as a VARCHAR beside a BIGINT does -- the
+    #| chunks of that column are split across workers instead, in proportion
+    #| to each column's decode weight, and the per-span arrays are stitched
+    #| back in chunk order: values stay in row order and the result is
+    #| identical to the serial one.
     #|
     #| :degree caps the worker count (defaults to DB_DUCKDB_DEGREE, else the
     #| core count).  Only a materialised, untouched result can be split:
@@ -857,10 +994,34 @@ class DB::DuckDB::Result does DB::Result
         # Work unit = one column over a contiguous span of chunks.  Splitting
         # a column between threads is only worth its stitch-up copy when the
         # columns alone cannot keep the workers fed.
-        my int $split = 1;
-        if $ncols == 1 || $nt >= 2 * $ncols {
-            $split = ($nt + $ncols - 1) div $ncols;
-            $split = $nch if $split > $nch;
+        # Per-column weight: a VARCHAR (or nested) value costs several
+        # numeric values to decode.  Splitting every column the same number
+        # of times therefore leaves the cheap columns finished early and
+        # their workers idle while the expensive one runs on -- the tail.
+        my int @weight;
+        my int $wsum = 0;
+        for ^$ncols -> int $col {
+            my int $w = column-weight(@!column-types[$col]);
+            @weight[$col] = $w;
+            $wsum += $w;
+        }
+
+        # Spans per column, proportional to that column's share of the total
+        # cost.  Cutting a column costs one stitch-up copy of its values, so
+        # a column is only split when it is expensive (weight > 1) or when it
+        # is the only column there is: copying a numeric column costs about
+        # what decoding it does, which would only move the work around.
+        my int @split;
+        for ^$ncols -> int $col {
+            my int $w = @weight[$col];
+            my int $sp = 1;
+            if $nch > 1 && ($w > 1 || $ncols == 1) {
+                $sp = ($nt * $w + $wsum - 1) div $wsum;
+                $sp = 1   if $sp < 1;
+                $sp = $nt if $sp > $nt;
+                $sp = $nch if $sp > $nch;
+            }
+            @split[$col] = $sp;
         }
 
         # Flat task tables (column, first chunk, end chunk, weight).  Nested
@@ -871,8 +1032,9 @@ class DB::DuckDB::Result does DB::Result
         my int @t-to;
         my int @t-w;
         for ^$ncols -> int $col {
-            my int $w = column-weight(@!column-types[$col]);
-            my int $step = ($nch + $split - 1) div $split;
+            my int $w = @weight[$col];
+            my int $sp = @split[$col];
+            my int $step = ($nch + $sp - 1) div $sp;
             my int $i = 0;
             while $i < $nch {
                 my int $to = $i + $step;
@@ -951,7 +1113,9 @@ class DB::DuckDB::Result does DB::Result
             @cols[$col] = @parts[@idxs[0]];
             my int $k = 1;
             while $k < @idxs.elems {
-                @cols[$col].append: |@parts[@idxs[$k]];
+                # splice, not append-with-slip: a span can hold far more than
+                # the 65535 arguments a flattened list is allowed to carry.
+                @cols[$col].splice(@cols[$col].elems, 0, @parts[@idxs[$k]]);
                 $k++;
             }
         }
@@ -1013,8 +1177,6 @@ class DB::DuckDB::Result does DB::Result
                 next;
             }
 
-            my Bool $held = False;
-
             for ^$ncols -> int $col {
                 my $vec = duckdb-data-chunk-get-vector($chunk, $col);
 
@@ -1060,11 +1222,14 @@ class DB::DuckDB::Result does DB::Result
                         valid => Pointer,
                         chunk => $chunk,
                     );
-                    $held = True;
                 }
             }
 
-            @!owned-chunks.push: $chunk if $held;
+            # Ownership is unconditional: even a purely numeric chunk is
+            # referenced by the raw segments (their data/validity pointers
+            # point into it), so it has to stay alive until the view goes and
+            # be destroyed by hand afterwards.
+            @!owned-chunks.push: $chunk;
 
             $base += $size;
         }
@@ -1202,6 +1367,10 @@ class DB::DuckDB::Result does DB::Result
             duckdb-destroy-data-chunk($c) if $c.defined && $c.Bool;
         }
         @!owned-chunks = ();
+
+        # The prefetch worker reads from the raw result, so it has to be
+        # joined before the result dies underneath it.
+        self!prefetch-stop;
 
         duckdb-destroy-result($!raw);
 

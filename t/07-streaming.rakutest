@@ -96,6 +96,46 @@ ok $r2.chunks.head.is-valid, 'stream opened for the reuse check';
 $r2.finish;
 dies-ok { $r2.chunks }, 'chunks after finish dies';
 
+# --- the prefetch worker must not change what a stream yields
+{
+    my $with = $conn.query($sql, :stream);
+    my @a;
+    for $with.chunks -> $c { @a.append: $c.column-view(0).to-list }
+    $with.finish;
+
+    %*ENV<DB_DUCKDB_NO_PREFETCH> = '1';
+    my $without = $conn.query($sql, :stream);
+    my @b;
+    for $without.chunks -> $c { @b.append: $c.column-view(0).to-list }
+    $without.finish;
+    %*ENV<DB_DUCKDB_NO_PREFETCH> = Nil;
+
+    is-deeply @a, @b, 'prefetched and one-at-a-time streams agree';
+    is-deeply @a, @mat[0], 'prefetched stream matches the materialised column';
+}
+
+# --- abandoning a stream mid-way and freeing it must not hang or crash: the
+# prefetch worker is mid-fetch at that point and has to be joined.
+{
+    for ^5 {
+        my $r = $conn.query($sql, :stream);
+        my $c = $r.chunks.iterator.pull-one;
+        ok $c.is-valid, 'abandoned stream: first chunk is valid';
+        $r.free;
+    }
+    is $conn.query('SELECT count(*) FROM s').value.Int, 5000,
+        'connection still usable after streams abandoned mid-way';
+}
+
+# --- a stream dropped without draining at all
+{
+    my $r = $conn.query($sql, :stream);
+    $r.chunks.head;
+    $r.free;
+    is $conn.query('SELECT count(*) FROM s').value.Int, 5000,
+        'undrained stream leaves the connection usable';
+}
+
 # --- plain results are unaffected by the streaming bookkeeping
 my $plain = $conn.query('SELECT 1 AS x');
 is $plain.is-streaming, False, 'plain result is not streaming';

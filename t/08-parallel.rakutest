@@ -61,6 +61,20 @@ for 'v', 'b', 'dec3' -> $col {
     $r.finish;
 }
 
+# One expensive column beside a cheap one (BIGINT + VARCHAR) is the case the
+# planner answers by splitting the VARCHAR across workers rather than giving
+# each column one worker; the stitched result must still match serial.
+{
+    my $lop = 'SELECT b, v FROM p ORDER BY b';
+    my @want = serial-of($lop);
+    for (2, 3, 4, 8) -> $degree {
+        my $r = $conn.query($lop);
+        my @got = $r.column-arrays(:parallel, :degree($degree));
+        is-deeply @got, @want, "lopsided BIGINT+VARCHAR ($degree workers): identical to serial";
+        $r.finish;
+    }
+}
+
 # Below the threshold the flag is simply ignored; the serial answer is right.
 {
     my $small = 'SELECT b, v FROM p WHERE b < 100 ORDER BY b';
