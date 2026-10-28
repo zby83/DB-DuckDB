@@ -478,18 +478,19 @@ DATE / TIMESTAMP(_S/_MS/_NS) / TIME(_NS) 的底层载荷分别是 int32 天数�
    `24:00:00` 是合法值、小数部分要去掉尾零（`00:00:00.000400` → `01:02:03.0004`）、
    TIMESTAMP 固定最多 6 位而 TIMESTAMP_NS 最多 9 位。这几条都写进了 `t/12-temporal.rakutest`。
 
-#### C. 实测（1M 行，单进程单模式，`DB_DUCKDB_NO_TEMPORAL_SHIM` 切换两条路径）
+#### C. 实测（1M 行，`tools/perf/bench-temporal.raku`，单进程单模式，best-of 3）
 
 | 场景 | 纯 Raku 渲染 µs/值 | shim µs/值 | 倍数 |
 |---|---:|---:|---:|
-| DATE 单列 | 8.35 | 1.60 | 5.2× |
-| TIMESTAMP 单列 | 22.22 | 1.68 | 13.2× |
-| TIME 单列 | 5.23 | 1.67 | 3.1× |
-| 三列 `.arrays`（µs/行） | 43.34 | 6.95 | 6.2× |
+| DATE 单列 | 8.38 | 1.38 | 6.1× |
+| TIMESTAMP 单列 | 23.35 | 1.22 | 19.1× |
+| TIME 单列 | 4.58 | 1.27 | 3.6× |
+| 三列 `.arrays`（µs/行） | 35.88 | 4.78 | 7.5× |
 
-参照系：`SELECT ts::VARCHAR` 走 DuckDB 自己渲染再收 Str 是 1.62 µs/值，
+参照系：`SELECT ts::VARCHAR` 走 DuckDB 自己渲染再收 Str 是 1.30 µs/值，
 即 shim 已经把"Raku 侧生成文本"压到和"DuckDB 生成文本 + Raku 收 Str"同一量级，
-而 DuckDB 侧不再需要任何格式化工作。
+而 DuckDB 侧不再需要任何格式化工作。纯 Raku 回退路径仍有 3.6–6× 收益（TIMESTAMP 仍慢，
+因为它要拆微秒、逐段补零，是三条里最重的）。
 
 验证：`t/12-temporal.rakutest` 32 项断言；2.1 万个值（7 种 temporal 类型 × 含 NULL）
 与 `::VARCHAR` 逐值比对 0 差异；C 通道、纯 Raku 通道、完全无 shim 三条路径的 digest 完全相同。
@@ -513,6 +514,10 @@ raku -Ilib tools/perf/regress-p03-p04.raku
 
 # 惰性视图的内存曲线（外部采样，paths: views|chunks）
 powershell -File tools/perf/probe-views-rss.ps1 -Rows 200000 -Rounds 200
+
+# 时间列解码（单进程单模式，两次分别跑）
+raku -Ilib tools/perf/bench-temporal.raku 1000000
+$env:DB_DUCKDB_NO_TEMPORAL_SHIM='1'; raku -Ilib tools/perf/bench-temporal.raku 1000000
 ```
 
 > 早期一次性探针（`probe3/6/7` 等）已随调试残留清理，基线数据见上文表格。

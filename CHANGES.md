@@ -23,11 +23,12 @@ when the `DB` role contract is broken.
   from their integer payload instead of DuckDB's VARCHAR cast.** They used to come back as the
   text DuckDB formatted for each value; they are now rendered from the int32 day count (DATE)
   and the int64 counters (the rest), which removes DuckDB's per-value formatting *and* Raku's
-  per-value string assembly. Measured on 1M rows: DATE 8.35 → 1.60 µs/value (5.2×),
-  TIMESTAMP 22.22 → 1.68 µs/value (13.2×), TIME 5.23 → 1.67 µs/value (3.1×), and a three column
-  `.arrays` read 43.34 → 6.95 µs/row (6.2×).  The column contract is unchanged: the values are
-  still `Str`, and `TIMESTAMP_TZ` / `TIMESTAMP_TZ_NS` still come from DuckDB because their text
-  carries the session time zone.
+  per-value string assembly. Measured on 1M rows: DATE 8.38 → 1.38 µs/value (6.1×),
+  TIMESTAMP 23.35 → 1.22 µs/value (19.1×), TIME 4.58 → 1.27 µs/value (3.6×), and a three column
+  `.arrays` read 35.88 → 4.78 µs/row (7.5×); DuckDB's own `::VARCHAR` cast costs 1.30 µs/value,
+  so the driver's rendering is now as cheap as having DuckDB format the text.  The column contract
+  is unchanged: the values are still `Str`, and `TIMESTAMP_TZ` / `TIMESTAMP_TZ_NS` still come from
+  DuckDB because their text carries the session time zone.
 
 ### Added
 

@@ -492,9 +492,10 @@ convenience here — convert at the call site when you need it.
   directly from the payload instead of asking DuckDB to `CAST` each value. `dkd_temporal_join`
   in the same shim renders a whole chunk into one `0x01`-separated buffer (a `NULL` becomes
   `0x02`) that Raku splits once, and a pure Raku renderer produces exactly the same text when
-  no compiler is around. Measured on 1M rows against DuckDB's own cast: `DATE` 8.35 → 1.60,
-  `TIMESTAMP` 22.22 → 1.68, `TIME` 5.23 → 1.67 µs/value, and a three column `arrays()` read
-  43.34 → 6.95 µs/row. The text matches the `CAST` to the byte, including the `(BC)` suffix on
+  no compiler is around. Measured on 1M rows against DuckDB's own cast: `DATE` 8.38 → 1.38,
+  `TIMESTAMP` 23.35 → 1.22, `TIME` 4.58 → 1.27 µs/value, and a three column `arrays()` read
+  35.88 → 4.78 µs/row (the cast itself costs 1.30 µs/value, so this is the floor). The text
+  matches the `CAST` to the byte, including the `(BC)` suffix on
   pre-epoch dates, `24:00:00`, and fractional seconds with trailing zeros removed.
   `TIME_TZ` / `TIMESTAMP_TZ` / `TIMESTAMP_TZ_NS` stay on DuckDB's own rendering because their
   text carries the session zone. Set `DB_DUCKDB_NO_TEMPORAL_SHIM=1` to force the Raku renderer.
