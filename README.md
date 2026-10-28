@@ -17,10 +17,13 @@ AIGC:
 
 A DuckDB driver for Raku's [DB](https://raku.land/zef:raku-community-modules/DB) interface,
 implemented as a direct [NativeCall](https://docs.raku.org/language/nativecall) binding over
-the DuckDB C API — no external process, no hand-maintained FFI layer. The only C code in the
-distribution is a ~20-line pointer bridge that exists because the two remaining by-value
-`duckdb_result` accessors cannot be called safely from NativeCall on SysV platforms; it is
-compiled on first use and skipped entirely on Windows.
+the DuckDB C API — no external process, no hand-maintained FFI layer. The C in the
+distribution is three small self-contained files under `resources/`, none of which includes
+`duckdb.h` or links libduckdb: a ~45-line pointer bridge (the two remaining by-value
+`duckdb_result` accessors cannot be called safely from NativeCall on SysV platforms; built on
+first use, skipped entirely on Windows), a `VARCHAR` bulk decoder, and an Arrow release
+bridge. The two shims are optional — without a compiler the driver uses slower pure Raku
+paths.
 
 ```raku
 use DB::DuckDB;
@@ -45,12 +48,18 @@ Early but working. Implemented and covered by tests:
 * driver: `new`, `connect`, `query`, `execute`, `close`, `library-version`
 * connection: `prepare`, `prepare-nocache`, `query`, `execute`, `begin`, `commit`, `rollback`, `ping`, `finish`
 * statement: positional `?` and named `$name` placeholders (DuckDB syntax; `:name` is not supported), binding and rebinding, `execute`
-* result: `value`, `row`, `array`, `hash`, `arrays`, `hashes`, `column`, `column-arrays`, `names`, `rows`, `rows-changed`, `free`
+* result: `value`, `row`, `array`, `hash`, `arrays`, `hashes`, `column`, `column-view`, `column-views`, `column-arrays`, `:parallel`, `:degree`, `:stream`, `chunks`, `is-streaming`, `names`, `rows`, `rows-changed`, `free`
+* `DB::DuckDB::Arrow`: `arrow-chunk`, `with-arrow-chunks` — Arrow C data interface views, no Arrow extension and no NanoArrow
 
 Results are read chunk by chunk out of the vectors and decoded in Raku (`DB::DuckDB::Decoder`),
 because 2.0 stopped rendering several types through `duckdb_value_varchar`. `VARCHAR` columns
 are unpacked in bulk by a small C shim (see *Design notes*) and fall back to the per-value
 decoder when the shim cannot be built.
+
+Every chunk the driver fetches is destroyed again once its vector has been consumed or copied,
+including the chunks `column-views` holds for lazy decoding (released in `free`). Chunks that
+were never destroyed cost ~235 KB each, which is what made a 200k-row query leak ~23 MB per
+round; the whole suite now runs flat across hundreds of rounds.
 
 Not implemented (yet): callbacks/UDFs, extension loading, `Appender`, and anything that needs a
 by-value struct return (see *Design notes*).
@@ -61,8 +70,9 @@ by-value struct return (see *Design notes*).
 * `DB`, plus `Alien::Libduckdb`, which puts a libduckdb where this module can
   find it: a prebuilt archive in seconds, a cmake source build as fallback
   (5-20 minutes). `zef` resolves both automatically.
-* *Optional:* a C compiler for the `VARCHAR` shim. It is not required - without
-  one the driver just logs a note and uses the slower pure Raku decoder. Set
+* *Optional:* a C compiler for the `VARCHAR` and Arrow shims. It is not required - without
+  one the driver just logs a note and uses the slower pure Raku decoders (and the Raku
+  Arrow release callback, which leaks on Windows). Set
   `DB_DUCKDB_CC` if the compiler is not called `cc`/`gcc`/`clang` and not in one
   of the usual Windows toolchain directories.
 
@@ -240,7 +250,9 @@ value by value in `t/08-parallel.rakutest`).
 
 Measured on this machine, 1M rows, wall clock for the whole decode (median of
 four runs per shape; this is a 24-core box and the spread between runs is wide
-because GC dominates):
+because GC dominates). The numbers predate the weight-based split below; the
+one- and two-column rows are exactly the lopsided cases that motivated it, so
+treat them as a lower bound:
 
 | shape | serial | `:parallel` | speedup |
 |---|---|---|---|
@@ -256,6 +268,32 @@ Parallelism pays where the per-value cost is high (`VARCHAR` unpacking,
 only one or two columns are bound by the boxing step and by Raku's GC -- both
 shared between threads -- so the gain there is small. Below 20 000 rows the
 driver stays serial, because setting the workers up costs more than the decode.
+
+### Splitting by column weight
+
+Cutting every column into the same number of spans spreads the *work* evenly
+only if the columns cost the same. They do not: a `VARCHAR` value costs about
+four BIGINTs to decode, a nested value about three, `DECIMAL`/`HUGEINT` about
+two. With two such columns and four workers, an even split of spans leaves the
+cheap column's worker idle while the expensive one still runs, and a lopsided
+result can end up *slower* than the serial path.
+
+So the span count per column is `ceil(nt * w / sum-of-weights)`, capped at both
+`nt` and the chunk count, with weights `VARCHAR` 4, `LIST`/`STRUCT`/`MAP`/
+`ARRAY`/`UNION` 3, `DECIMAL`/`HUGEINT` 2, everything else 1. Plain numeric
+columns are left whole unless they are the only column, because stitching a
+numeric column back costs a copy that cancels the gain.
+
+Measured on 200k rows of `BIGINT + VARCHAR(40)`, 20 interleaved rounds in one
+process, paired median against the serial path:
+
+| workers | even split | by weight |
+|---|---|---|
+| `:degree(2)` | 1.22-1.24x | 1.20-1.38x |
+| `:degree(4)` | 0.92-0.93x | 1.29-1.32x |
+
+The point is the second row: adding workers no longer costs speed. Absolute
+ratios move by up to 20% with machine load.
 
 Two cases cannot be split and fall back to the serial path automatically: a
 streaming result (its chunks belong to the stream, not to a chunk list) and a
@@ -286,12 +324,102 @@ for $r.chunks -> $chunk {
 vector, so the driver expires the previous chunk (and every view it handed out)
 before fetching the next one; any read through a stale chunk or view raises
 instead of returning another row's data. That is the trade-off for not copying:
-consume inside the loop body and let the chunk go.
+consume inside the loop body and let the chunk go. `$chunk.is-valid` reports
+whether the driver has moved on; `.size` and `.column-count` stay readable
+either way, because they are plain numbers rather than pointers.
 
 Measured on this machine, 1M rows x 3 columns (`bigint`, `double`, `varchar`):
 first usable chunk after **12 ms**, versus **5.8 s** to materialise the whole
 result through `column-arrays`; summing the `bigint` column while streaming
 takes 3.9 s and agrees exactly with `SELECT sum(a)`.
+
+### Prefetching
+
+`chunks` used to take turns with the engine: fetch, decode, fetch. The engine
+computes while you decode nothing, and sits idle while you decode. A worker
+thread now pulls the next chunk while the caller works on the current one.
+
+The queue is two slots deep, not more: a chunk is ~235 KB and decoding it costs
+several times what fetching it costs, so a deeper queue would only raise time
+to first chunk and memory. Two slots are enforced with a token channel -- the
+worker takes a token before fetching, the caller returns one when it drops the
+previous chunk -- so at most two chunks are alive.
+
+Nothing changes at the API: `free` stops the worker, joins it and destroys
+anything still queued before the result goes away, so a stream abandoned after
+one chunk is safe. Measured 300k rows, 7-9 interleaved rounds: **1.06-1.13x**
+on a decode-bound full scan, **1.03-1.18x** on an engine-bound streaming
+aggregation, time to first chunk unchanged, RSS plateau +17 MB.
+`DB_DUCKDB_NO_PREFETCH=1` restores the one-at-a-time path.
+
+## Arrow views
+
+`DB::DuckDB::Arrow` exposes a chunk of a materialised result through the Arrow C
+data interface, so the buffers can be handed to another component instead of
+being boxed into Raku values here:
+
+```raku
+use DB::DuckDB::Arrow;
+
+my $r = $conn.query('SELECT id, tags FROM items');
+
+my $chunk = arrow-chunk($r, 0);          # 0-based chunk index, 2048 rows each
+my $col   = $chunk.column(1);            # LIST<VARCHAR>
+say $chunk.length;                       # rows in this chunk
+say $chunk.columns;
+say $col.null-count;
+say $col.children[0].strs;               # the child vector of the list
+$chunk.free;                             # idempotent
+
+with-arrow-chunks($r, -> $c, $i { ... });  # frees every chunk for you
+```
+
+`with-arrow-chunks` hands each chunk and its index to the block and frees the
+chunk on the way out, so nothing leaks if the block dies. Chunks are numbered
+the same way as `arrow-chunk`.
+
+`Column` gives typed access without boxing: `.ints`, `.int32s`, `.nums`,
+`.bools`, `.strs` (each returns a `List`), `.is-null($i)`, `.children` for
+recursing into `LIST`/`STRUCT`, plus the raw `.buffer($j)` pointer and
+`.length` for talking to something that wants the buffers themselves. `Chunk`
+also exposes `.addr` for the `ArrowArray*` struct.
+
+There is no `LOAD arrow` and no NanoArrow dependency: the Arrow C data interface
+is two ten-field structs, so `ArrowArray` / `ArrowSchema` are declared directly
+as `repr('CStruct')`.
+
+This is not a faster read path. `strs` has to follow the offset buffer and copy
+each value out, which on 200k rows is 6.3 s against 1.7 s for the bulk
+`join-varchar` decoder used by `column()` -- about 3.8x slower. Use it for
+nested types, for passing data to other libraries, or when you want the Arrow
+buffers as they are.
+
+Releasing an Arrow array means calling a callback pointer, and doing that from
+Raku leaked on Windows (~174 MB to ~711 MB over 30k releases); the small
+`resources/duckdb-arrow-shim.c` moves the indirect call to the C side and keeps
+it flat. It is built on demand next to the VARCHAR shim. `DB_DUCKDB_ARROW_SHIM`
+points at a prebuilt library, `DB_DUCKDB_ARROW_DEBUG=1` logs which release path
+is taken.
+
+A chunk fetched from the result is owned by the caller: `arrow-chunk` destroys
+it right after the conversion has copied the data into Arrow-owned buffers, so
+the Arrow view does not keep the DuckDB result alive.
+
+## Environment switches
+
+| variable | effect |
+|---|---|
+| `DB_DUCKDB_DEGREE` | default worker count for `column-arrays(:parallel)` |
+| `DB_DUCKDB_NO_PREFETCH=1` | one chunk at a time in `chunks`, no prefetch worker |
+| `DB_DUCKDB_NO_COLUMN_VIEW=1` | `column-views` falls back to plain `column-arrays` (decodes eagerly, holds nothing) |
+| `DB_DUCKDB_ARROW_DEBUG=1` | log which Arrow release path is taken |
+| `DB_DUCKDB_ARROW_SHIM` | path of a prebuilt Arrow release shim |
+| `DB_DUCKDB_LIB` | path of the libduckdb to load |
+| `DB_DUCKDB_NO_VARCHAR_JOIN=1` | per-value `VARCHAR` decoding, no join buffer |
+| `DB_DUCKDB_NO_VARCHAR_SHIM=1` | no C shim at all, pure Raku decoder |
+
+The shim build variables (`DB_DUCKDB_VARCHAR_SHIM`, `DB_DUCKDB_SHIM_CACHE`,
+`DB_DUCKDB_CC`, `DB_DUCKDB_SHIM_TRACE`) are listed under *The VARCHAR shim*.
 
 ## Type mapping (DuckDB → Raku)
 
@@ -371,8 +499,13 @@ raku -Ilib t/03-types.rakutest    # every 2.0 type vs. DuckDB's own text renderi
 raku -Ilib t/04-varchar-shim.rakutest   # the VARCHAR shim, including its fallbacks
 raku -Ilib t/05-appender.rakutest       # appender, insert-rows, type mapping
 raku -Ilib t/06-column-view.rakutest    # column-views vs column-arrays, all types
-raku -Ilib t/07-streaming.rakutest      # chunks, 2048-row vectors, chunk lifetime
-raku -Ilib t/08-parallel.rakutest       # parallel column decode vs the serial path
+raku -Ilib t/07-streaming.rakutest      # chunks, 2048-row vectors, chunk lifetime,
+                                        # prefetch vs one-at-a-time
+raku -Ilib t/08-parallel.rakutest       # parallel column decode vs the serial path,
+                                        # including lopsided results at 2/3/4/8 workers
+raku -Ilib t/09-lazy-view.rakutest      # lazily decoded views and their cleanup
+raku -Ilib t/10-varchar-join.rakutest   # the join-buffer VARCHAR decoder and its fallbacks
+raku -Ilib t/11-arrow.rakutest          # Arrow C data interface views, nested types, release
 ```
 
 No `prove` harness is required -- each file is a standalone `Test` script.
