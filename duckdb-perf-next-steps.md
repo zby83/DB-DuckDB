@@ -449,6 +449,57 @@ powershell -File tools/perf/probe-views-rss.ps1 -Rows 200000 -Rounds 200 [-Path 
 - RSS 由 PowerShell 侧外部采样 `WorkingSet64`，算整体/分三段斜率、平台带宽、后段 r²，输出 CSV 并给判读。
   采样必须放外部：从 Rakudo 里再拉 PowerShell 子进程会把父控制台打成一堆 CLIXML。
 
+### 7.8 时间/日期原生解码通道（0.6.9，2026-10-29）
+
+7.6 列的"时间/日期/DECIMAL/ENUM 目前都经 DuckDB 文本渲染返回 Str"这一条，先做时间/日期。
+
+#### A. 做法
+
+DATE / TIMESTAMP(_S/_MS/_NS) / TIME(_NS) 的底层载荷分别是 int32 天数与 int64 计数，
+文本可以从整数直接算出来，不必让 DuckDB 先 `CAST(... AS VARCHAR)` 再让 Raku 收 Str：
+
+- `resources/duckdb-varchar-shim.c` 增加 `dkd_temporal_join(data, validity, n, out, cap, kind)`：
+  按 kind 把整块（最多 2048 行）渲染进一块带 `0x01` 分隔的缓冲，NULL 写 `0x02`，
+  Raku 侧一次 `split` 取出整段，与 VARCHAR join 通道同构。
+- `Result.rakumod` 的 `push-temporal` 优先走 shim；没有 C 编译器时回落到纯 Raku 渲染器
+  （`push-days` / `push-stamps` / `push-times`），两者输出逐字节一致。
+- TIMESTAMP_TZ / TIMESTAMP_TZ_NS **仍走 DuckDB 自己的渲染**：它们的文本含会话时区，
+  光凭 payload 无法复现。
+
+#### B. 三个踩到的坑
+
+1. **kind 编码不能从 0 起。** 第一版用 `DKD_TEMPORAL_DATE = 0`，结果 DATE 列仍慢 ——
+   Raku 侧用 `elsif temporal-kind($tid) -> $kind` 绑定，而 `0` 在 Raku 为假，分支根本没进，
+   DATE 悄悄落回逐值通用解码。现在 kind 从 1 起，同时把 shim ABI 从 3 提到 4，
+   `Result.rakumod` 的探测条件同步改成 `$abi >= 4`，避免旧 dll 按旧语义读新编码。
+2. **日历要向下取整。** C 的 `/` 向零截断，1970 年前的秒数会算错一天；shim 里用
+   `dkd_floor_div` 统一向负无穷取整，再套 Howard Hinnant 的 civil-from-days。
+3. **文本格式有四处不是"补零就完事"**：公元前日期是 `0001-12-31 (BC)`（年份取 `1-y` 再补 4 位）、
+   `24:00:00` 是合法值、小数部分要去掉尾零（`00:00:00.000400` → `01:02:03.0004`）、
+   TIMESTAMP 固定最多 6 位而 TIMESTAMP_NS 最多 9 位。这几条都写进了 `t/12-temporal.rakutest`。
+
+#### C. 实测（1M 行，单进程单模式，`DB_DUCKDB_NO_TEMPORAL_SHIM` 切换两条路径）
+
+| 场景 | 纯 Raku 渲染 µs/值 | shim µs/值 | 倍数 |
+|---|---:|---:|---:|
+| DATE 单列 | 8.35 | 1.60 | 5.2× |
+| TIMESTAMP 单列 | 22.22 | 1.68 | 13.2× |
+| TIME 单列 | 5.23 | 1.67 | 3.1× |
+| 三列 `.arrays`（µs/行） | 43.34 | 6.95 | 6.2× |
+
+参照系：`SELECT ts::VARCHAR` 走 DuckDB 自己渲染再收 Str 是 1.62 µs/值，
+即 shim 已经把"Raku 侧生成文本"压到和"DuckDB 生成文本 + Raku 收 Str"同一量级，
+而 DuckDB 侧不再需要任何格式化工作。
+
+验证：`t/12-temporal.rakutest` 32 项断言；2.1 万个值（7 种 temporal 类型 × 含 NULL）
+与 `::VARCHAR` 逐值比对 0 差异；C 通道、纯 Raku 通道、完全无 shim 三条路径的 digest 完全相同。
+
+#### D. 对剩余清单的影响
+
+时间通道已落地。DECIMAL 与 ENUM 仍走文本（DECIMAL 载荷是 int + scale，ENUM 是字典 + smallint 索引），
+按同一套路可以复用 `push-temporal` 的分帧结构；收益预计小于时间列（DECIMAL 的文本较短、
+ENUM 需要先取字典），建议在 Parquet 直读写之前先各做一次小样本实测再决定。
+
 ---
 
 ## 附：本机复核命令

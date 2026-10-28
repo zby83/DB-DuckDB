@@ -431,7 +431,8 @@ The shim build variables (`DB_DUCKDB_VARCHAR_SHIM`, `DB_DUCKDB_SHIM_CACHE`,
 | `FLOAT` / `DOUBLE` | `Num` |
 | `VARCHAR` | `Str` |
 | `NULL` (any type) | `Any` (undefined) |
-| `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMP_S/_MS/_NS`, `TIME_TZ`, `TIMESTAMP_TZ`, `TIMESTAMP_TZ_NS` | `Str` in DuckDB's own ISO rendering (session time zone honoured) |
+| `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMP_S/_MS/_NS`, `TIME_NS` | `Str` in DuckDB's ISO format, rendered from the integer payload (byte identical to `CAST(x AS VARCHAR)`) |
+| `TIME_TZ`, `TIMESTAMP_TZ`, `TIMESTAMP_TZ_NS` | `Str` in DuckDB's own ISO rendering (session time zone honoured) |
 | `DECIMAL`, `HUGEINT` / `UHUGEINT` | `Str`, exact and lossless |
 | `BLOB`, `UUID`, `ENUM`, `INTERVAL`, `LIST`, `STRUCT`, `MAP`, `UNION`, `BIT`, `BIGNUM`, `ARRAY` | `Str` in DuckDB's textual rendering |
 | `SQLNULL` type | `Any` |
@@ -486,6 +487,17 @@ convenience here — convert at the call site when you need it.
   selection buffer mistaken for a string vector) and any unreadable pointer make
   it return `DKD_NOT_FLAT`, which is the signal to fall back to the per-value
   decoder for that chunk.
+* **Temporal columns are formatted by the driver, not by DuckDB.** A `DATE` is an int32 day
+  count and the `TIMESTAMP*` / `TIME*` types are int64 counters, so the text can be computed
+  directly from the payload instead of asking DuckDB to `CAST` each value. `dkd_temporal_join`
+  in the same shim renders a whole chunk into one `0x01`-separated buffer (a `NULL` becomes
+  `0x02`) that Raku splits once, and a pure Raku renderer produces exactly the same text when
+  no compiler is around. Measured on 1M rows against DuckDB's own cast: `DATE` 8.35 → 1.60,
+  `TIMESTAMP` 22.22 → 1.68, `TIME` 5.23 → 1.67 µs/value, and a three column `arrays()` read
+  43.34 → 6.95 µs/row. The text matches the `CAST` to the byte, including the `(BC)` suffix on
+  pre-epoch dates, `24:00:00`, and fractional seconds with trailing zeros removed.
+  `TIME_TZ` / `TIMESTAMP_TZ` / `TIMESTAMP_TZ_NS` stay on DuckDB's own rendering because their
+  text carries the session zone. Set `DB_DUCKDB_NO_TEMPORAL_SHIM=1` to force the Raku renderer.
 * **Works on Windows without an import library**: the DLL is loaded at runtime, so the MSVC
   `.lib` that ships with the C API is not needed.
 
@@ -506,6 +518,8 @@ raku -Ilib t/08-parallel.rakutest       # parallel column decode vs the serial p
 raku -Ilib t/09-lazy-view.rakutest      # lazily decoded views and their cleanup
 raku -Ilib t/10-varchar-join.rakutest   # the join-buffer VARCHAR decoder and its fallbacks
 raku -Ilib t/11-arrow.rakutest          # Arrow C data interface views, nested types, release
+raku -Ilib t/12-temporal.rakutest       # date/time/timestamp rendering vs DuckDB's own cast,
+                                        # pre-epoch and extreme values, NULLs, lazy views
 ```
 
 No `prove` harness is required -- each file is a standalone `Test` script.

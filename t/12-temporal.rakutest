@@ -1,0 +1,173 @@
+use Test;
+use DB::DuckDB;
+use DB::DuckDB::VarcharShim;
+
+# Tests for the temporal decode path.
+#
+# DATE / TIMESTAMP* / TIME* used to be rendered by DuckDB's own VARCHAR cast
+# and handed back as Str.  They are now produced from the integer payload: the
+# C shim (dkd_temporal_join) renders a whole chunk into one buffer, and a pure
+# Raku renderer does the same thing value by value when no compiler is around.
+# Both must reproduce DuckDB's VARCHAR text exactly -- the (BC) suffix on
+# pre-epoch dates, dropped trailing zeros on fractional seconds, 24:00:00 and
+# the extreme timestamp all show up here because a hand written renderer gets
+# exactly those wrong.
+
+my $db-file = $*TMPDIR.add("db-duckdb-temporal-{$*PID}.duckdb");
+LEAVE { $db-file.unlink if $db-file.e }
+
+my $db = DB::DuckDB.new(path => $db-file.absolute);
+LEAVE { $db.finish }
+
+my $shim = shim-active();
+
+# ---------------------------------------------------------------- ABI probe
+if $shim {
+    my $mod = try { require ::('DB::DuckDB::VarcharShim::Native') };
+    ok $mod.WHO<&join-temporal>.defined, 'join-temporal entry point is present';
+
+    my $abi = $mod.WHO<&shim-abi>.defined ?? $mod.WHO<&shim-abi>() !! 0;
+    ok $abi >= 4, 'ABI is at least 4, so the temporal kind codes are trusted';
+}
+else {
+    skip 'no C compiler available, temporal shim build skipped', 2;
+}
+
+# ------------------------------------------------------------ the edge table
+$db.execute(q:to/SQL/);
+    create table e as select * from (values
+        (DATE '1970-01-01', TIMESTAMP '1970-01-01 00:00:00',        TIME '00:00:00'),
+        (DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59.999999', TIME '23:59:59.999999'),
+        (DATE '0001-12-31', TIMESTAMP '1677-09-21 12:34:56.789012', TIME '12:34:56.1'),
+        (DATE '9999-12-31', TIMESTAMP '2262-04-11 23:47:16.854775', TIME '24:00:00'),
+        (DATE '1582-10-15', TIMESTAMP '2000-01-01 00:00:00.000001', TIME '01:02:03.000400'),
+        (DATE '1955-11-05', TIMESTAMP '1900-02-28 06:00:00',        TIME '00:00:00.5'),
+        (NULL,              NULL,                                   NULL)
+    ) v(d, ts, tm)
+    SQL
+
+my @rows = $db.query('select d, ts, tm from e').arrays;
+
+my @want-d = '1970-01-01', '1969-12-31', '0001-12-31', '9999-12-31', '1582-10-15', '1955-11-05', Any;
+my @want-t = (
+    '1970-01-01 00:00:00',
+    '1969-12-31 23:59:59.999999',
+    '1677-09-21 12:34:56.789012',
+    '2262-04-11 23:47:16.854775',
+    '2000-01-01 00:00:00.000001',
+    '1900-02-28 06:00:00',
+    Any,
+);
+my @want-m = '00:00:00', '23:59:59.999999', '12:34:56.1', '24:00:00', '01:02:03.0004', '00:00:00.5', Any;
+
+is-deeply @rows.map(*[0]).List, @want-d.List, 'DATE renders as YYYY-MM-DD, NULL as Any';
+is-deeply @rows.map(*[1]).List, @want-t.List, 'TIMESTAMP keeps at most 6 fractional digits and drops trailing zeros';
+is-deeply @rows.map(*[2]).List, @want-m.List, 'TIME keeps 24:00:00 and drops trailing zeros';
+
+# Every value must be a Str, not a DateTime or a number: the column contract
+# is unchanged, only the way the text is produced changed.
+for 0, 1, 2 -> $i {
+    my @col = $db.query('select d, ts, tm from e').column($i);
+    ok @col.grep(*.defined).all ~~ Str, "column $i yields Str values";
+    ok @col.grep(*.defined).elems == 6, "column $i keeps all non-NULL rows";
+}
+
+# -------------------------------------------------------- every type id path
+# TIMESTAMP_S / _MS / _NS and TIME_NS each carry a different unit in the same
+# int64 payload; the kind code decides how it is divided.
+$db.execute(q:to/SQL/);
+    create table b as select
+        i as id,
+        make_date(1969, 12, 31) + (i % 25000)::INTEGER as d,
+        make_timestamp(i * 1234567) as ts,
+        make_timestamp(i * 1234567)::TIMESTAMP_S  as ts_s,
+        make_timestamp(i * 1234567)::TIMESTAMP_MS as ts_ms,
+        make_timestamp(i * 1234567)::TIMESTAMP_NS as ts_ns,
+        (TIME '00:00:00' + (i % 86400)::BIGINT * INTERVAL 1 SECOND)::TIME as tm,
+        (TIME '00:00:00' + (i % 86400)::BIGINT * INTERVAL 1 SECOND)::TIME_NS as tm_ns
+      from range(1, 2001) t(i)
+    SQL
+
+my @cols = <d ts ts_s ts_ms ts_ns tm tm_ns>;
+my @got  = $db.query("select { @cols.join(',') } from b order by id").arrays;
+my @want = $db.query("select { @cols.map(* ~ '::VARCHAR').join(',') } from b order by id").arrays;
+
+is @got.elems, 2000, 'every bulk row came back';
+
+my Int $bad = 0;
+for ^@got.elems -> $r {
+    for ^@cols.elems -> $i {
+        my $g = @got[$r][$i];
+        my $w = @want[$r][$i];
+        $bad++ unless (defined($g) && $g eq $w) || (!defined($g) && !defined($w));
+    }
+}
+is $bad, 0, "all { @got.elems * @cols.elems } temporal values match DuckDB's own rendering";
+
+# ------------------------------------------------------------- NULL handling
+$db.execute('create table n (id integer, d date, ts timestamp, tm time)');
+$db.execute('insert into n values (1, NULL, NULL, NULL)');
+$db.execute(q{insert into n values (2, DATE '2000-01-01', TIMESTAMP '2000-01-01 12:00:00.5', TIME '12:00:00.5')});
+$db.execute('insert into n values (3, NULL, NULL, NULL)');
+
+my @n = $db.query('select d, ts, tm from n order by id').arrays;
+is-deeply @n.map(*[0]).List, (Any, '2000-01-01', Any).List, 'NULL DATE maps to Any';
+is-deeply @n.map(*[1]).List, (Any, '2000-01-01 12:00:00.5', Any).List, 'NULL TIMESTAMP maps to Any';
+is-deeply @n.map(*[2]).List, (Any, '12:00:00.5', Any).List, 'NULL TIME maps to Any';
+
+# A column that is entirely NULL exercises the validity mask with no data to
+# render; the filler must not invent values.
+$db.execute('create table z (d date)');
+$db.execute('insert into z select NULL from range(1, 100)');
+my @z = $db.query('select d from z').column(0);
+is @z.elems, 99, 'all-NULL column keeps its width';
+ok @z.grep(*.defined).elems == 0, 'all-NULL column yields no values';
+
+# ---------------------------------------------------- the three decode paths
+if $shim {
+    my $exe    = $*EXECUTABLE.absolute;
+    my $script = $?FILE.IO.parent.add('temporal-digest.raku').absolute;
+
+    sub run-digest(*%env --> Str) {
+        my %e = %*ENV;
+        %e{$_}:delete for %env.keys;
+        %e{$_} = %env{$_} for %env.keys;
+        my $proc = run($exe, '-Ilib', $script, :out, :err, :env(%e));
+        my $out  = $proc.out.slurp(:close);
+        my $err  = $proc.err.slurp(:close);
+        is $proc.exitcode, 0, "digest script exits cleanly ({ %env.raku })" or diag $err;
+        $out;
+    }
+
+    my $shimmed = run-digest();
+    my $raku    = run-digest(DB_DUCKDB_NO_TEMPORAL_SHIM => '1');
+    my $pure    = run-digest(DB_DUCKDB_NO_TEMPORAL_SHIM => '1', DB_DUCKDB_NO_VARCHAR_SHIM => '1');
+
+    ok $shimmed.chars > 0, 'digest is not empty';
+    is $shimmed, $raku, 'C shim agrees with the Raku renderers';
+    is $shimmed, $pure, 'C shim agrees with a run that has no shim at all';
+    ok $shimmed.contains('mismatched=0'), 'digest reports no mismatch against DuckDB';
+    ok $shimmed.contains('view-eqv=True'), 'lazy column view matches the eager decode';
+}
+else {
+    skip 'no C compiler available, cross path comparison skipped', 5;
+}
+
+# ----------------------------------------------------------- lazy view path
+my @eager = $db.query("select { @cols.join(',') } from b order by id").column(1);
+my $view  = $db.query("select { @cols.join(',') } from b order by id").column-view(1);
+
+is $view.elems, @eager.elems, 'view width matches the eager column';
+is-deeply $view.to-list.List, @eager.List, 'view decodes to the same timestamps';
+is-deeply $view.at(1), @eager[1], 'view at() agrees with the eager column';
+is-deeply $view.slice(10, 4).to-list.List, @eager[10 .. 13].List, 'view slice agrees';
+
+# ------------------------------------------------------- TIMESTAMP WITH TIME ZONE
+# Kept on the generic path: its text carries the session time zone, which the
+# raw count cannot reproduce.  The value must still be DuckDB's own text.
+my @tz = $db.query("select TIMESTAMP '2000-01-01 00:00:00'::TIMESTAMPTZ").column(0);
+my @tz-want = $db.query("select (TIMESTAMP '2000-01-01 00:00:00'::TIMESTAMPTZ)::VARCHAR").column(0);
+is @tz[0], @tz-want[0], 'TIMESTAMPTZ still comes back as DuckDB renders it';
+ok @tz[0] ~~ Str, 'TIMESTAMPTZ is a Str';
+
+done-testing;

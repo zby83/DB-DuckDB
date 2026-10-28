@@ -13,6 +13,7 @@ use nqp;
 # per-value decoder remains a correct fallback.
 my $varchar-unpacker;
 my $varchar-joiner;
+my $temporal-joiner;
 my Bool $varchar-probed = False;
 
 #| Load the shim module once and cache both entry points.
@@ -53,13 +54,26 @@ sub probe-varchar-shim(--> Nil)
             $abi = (try { $mod.WHO<&shim-abi>() }) // 1;
         }
         {
-            unpack => $pick('&unpack-varchar'),
-            join   => ($abi >= 2 ?? $pick('&join-varchar') !! Nil),
+            unpack   => $pick('&unpack-varchar'),
+            join     => ($abi >= 2 ?? $pick('&join-varchar') !! Nil),
+            # ABI 4 renumbered the temporal kind codes (they start at 1 now,
+            # because 0 is false in Raku); an ABI 3 library would read them
+            # as a different type, so only 4 and later may drive this path.
+            temporal => ($abi >= 4 ?? $pick('&join-temporal') !! Nil),
         };
     }) // Nil;
     $varchar-unpacker = ($found.defined ?? $found<unpack> !! Nil) // Nil;
     $varchar-joiner   = $allow-join && $found.defined
         ?? ($found<join> // Nil) !! Nil;
+
+    # The temporal renderer is switched separately: it replaces the Raku
+    # renderers, which the tests pin against DuckDB's own VARCHAR cast.
+    if %*ENV<DB_DUCKDB_NO_TEMPORAL_SHIM> {
+        $temporal-joiner = Nil;
+    }
+    else {
+        $temporal-joiner = $found.defined ?? ($found<temporal> // Nil) !! Nil;
+    }
 }
 
 #| The separator-joined VARCHAR decoder (one decode, one split per chunk).
@@ -75,6 +89,40 @@ sub varchar-unpacker()
     $varchar-unpacker;
 }
 
+#| The C temporal renderer, or Nil when the shim is unavailable.
+sub temporal-joiner()
+{
+    probe-varchar-shim();
+    $temporal-joiner;
+}
+
+# The DKD_TEMPORAL_* codes of resources/duckdb-varchar-shim.c.  Keeping the
+# numbers on the Raku side lets one filler cover every temporal type instead
+# of one branch per DuckDB type id.  They start at 1 because the caller binds
+# the result of temporal-kind() with `-> $kind`, and 0 is false in Raku.
+my constant TEMPORAL-DATE    = 1;
+my constant TEMPORAL-TS-US   = 2;
+my constant TEMPORAL-TS-S    = 3;
+my constant TEMPORAL-TS-MS   = 4;
+my constant TEMPORAL-TS-NS   = 5;
+my constant TEMPORAL-TIME-US = 6;
+my constant TEMPORAL-TIME-NS = 7;
+
+#| Code for a DuckDB type id the C shim can render, or Nil.  TIMESTAMP_TZ and
+#| TIMESTAMP_TZ_NS are absent on purpose: their text form carries the session
+#| time zone, which the raw count alone cannot reproduce.
+my sub temporal-kind(int32 $tid --> UInt)
+{
+    return TEMPORAL-DATE    if $tid == DUCKDB_TYPE_DATE;
+    return TEMPORAL-TS-US   if $tid == DUCKDB_TYPE_TIMESTAMP;
+    return TEMPORAL-TS-S    if $tid == DUCKDB_TYPE_TIMESTAMP_S;
+    return TEMPORAL-TS-MS   if $tid == DUCKDB_TYPE_TIMESTAMP_MS;
+    return TEMPORAL-TS-NS   if $tid == DUCKDB_TYPE_TIMESTAMP_NS;
+    return TEMPORAL-TIME-US if $tid == DUCKDB_TYPE_TIME;
+    return TEMPORAL-TIME-NS if $tid == DUCKDB_TYPE_TIME_NS;
+    Nil;
+}
+
 #========================================================================
 # Bulk column fillers
 #
@@ -88,6 +136,188 @@ sub varchar-unpacker()
 # `Any` is the NULL placeholder everywhere, matching what the per-value
 # decoders return.
 #========================================================================
+
+# --- temporal -----------------------------------------------------------
+# DuckDB renders a DATE or a TIMESTAMP by building a Value and casting it to
+# VARCHAR through ICU.  Measured on this machine that is ~6 us per DATE and
+# ~240 us per TIMESTAMP: the text form of a timestamp costs hundreds of times
+# more than the int64 it was built from, which makes a plain
+# `SELECT ts FROM t` look like a slow query when the engine is actually done
+# in milliseconds.
+#
+# The layout is trivial, so the text is assembled here instead: a DATE is an
+# int32 day count since 1970-01-01, a TIMESTAMP an int64 count of its own unit
+# since the same epoch, a TIME an int64 count since midnight.  Every renderer
+# below takes that integer and produces exactly the string DuckDB would have.
+
+#| Zero pad to two digits.
+my sub pad2(Int $v --> Str) { $v < 10 ?? '0' ~ $v !! $v.Str }
+
+#| Zero pad to four digits.
+my sub pad4(Int $v --> Str)
+{
+    return $v.Str if $v > 999;
+    my Str $s = $v.Str;
+    ('0' x (4 - $s.chars)) ~ $s;
+}
+
+#| Day count since 1970-01-01 -> (year, month, day).  Howard Hinnant's
+#| civil_from_days; Raku's `div` already floors, which is what the algorithm
+#| assumes, so negative day counts (dates before the epoch) need no fixup.
+my sub civil-from-days(Int $z --> List)
+{
+    my Int $u   = $z + 719468;
+    my Int $era = $u div 146097;
+    my Int $doe = $u - $era * 146097;
+    my Int $yoe = ($doe - $doe div 1460 + $doe div 36524 - $doe div 146096) div 365;
+    my Int $doy = $doe - (365 * $yoe + $yoe div 4 - $yoe div 100);
+    my Int $mp  = (5 * $doy + 2) div 153;
+    my Int $d   = $doy - (153 * $mp + 2) div 5 + 1;
+    my Int $m   = $mp < 10 ?? $mp + 3 !! $mp - 9;
+    my Int $y   = $yoe + $era * 400 + ($m <= 2 ?? 1 !! 0);
+    ($y, $m, $d);
+}
+
+#| 'YYYY-MM-DD'.  Dates before year 1 print the way DuckDB prints them: the
+#| astronomical year 0 is "0001" with a " (BC)" suffix, year -1 is "0002",
+#| and so on.
+my sub day-text(Int $z --> Str)
+{
+    my ($y, $m, $d) = civil-from-days($z);
+    return pad4(1 - $y) ~ '-' ~ pad2($m) ~ '-' ~ pad2($d) ~ ' (BC)' if $y <= 0;
+    pad4($y) ~ '-' ~ pad2($m) ~ '-' ~ pad2($d);
+}
+
+#| 'HH:MM:SS' with a fractional part only when there is one, $digits wide
+#| including the trailing zeros DuckDB keeps inside the fraction... and only
+#| inside: a value of exactly .716500 is printed as .7165, so the fraction is
+#| trimmed at the right end.
+my sub clock-text(Int $secs, Int $frac, Int $digits --> Str)
+{
+    my Str $base = pad2($secs div 3600) ~ ':' ~ pad2(($secs div 60) % 60)
+                 ~ ':' ~ pad2($secs % 60);
+    return $base if $digits == 0 || $frac == 0;
+    my Str $f = $frac.abs.Str;
+    $f = ('0' x ($digits - $f.chars)) ~ $f if $f.chars < $digits;
+    $f = $f.subst(/ '0'+ $ /, '');
+    $f.chars ?? $base ~ '.' ~ $f !! $base;
+}
+
+#| TIMESTAMP text: $v counts $per-sec units since 1970-01-01T00:00:00Z.
+my sub stamp-text(Int $v, Int $per-sec, Int $digits --> Str)
+{
+    # `div` floors, so a pre-epoch value splits into a whole day plus a
+    # non-negative time of day -- exactly the layout the formatter needs.
+    my Int $secs = $v div $per-sec;
+    my Int $frac = $v - $secs * $per-sec;
+    my Int $days = $secs div 86400;
+    my Int $tod  = $secs - $days * 86400;
+    day-text($days) ~ ' ' ~ clock-text($tod, $frac, $digits);
+}
+
+#| TIME text: $v counts $per-sec units since midnight.
+my sub time-text(Int $v, Int $per-sec, Int $digits --> Str)
+{
+    clock-text($v div $per-sec, $v - ($v div $per-sec) * $per-sec, $digits);
+}
+
+#| Push one rendered column, honouring the validity bitmap.  The renderer is
+#| a named sub reference, so the loop stays monomorphic per column.
+my sub push-rendered(@dst, $a, Pointer $validity, uint64 $size, &render --> Nil)
+{
+    my uint64 $r = 0;
+
+    unless $validity.defined {
+        loop (; $r < $size; $r++) { @dst.push: render($a[$r]) }
+        return;
+    }
+
+    my CArray[uint64] $mask = nativecast(CArray[uint64], $validity);
+    while $r < $size {
+        my uint64 $word = $mask[$r div 64];
+        my uint64 $stop = $r + 64;
+        $stop = $size if $stop > $size;
+        my uint64 $bit = 1;
+        loop (; $r < $stop; $r++) {
+            if $word +& $bit { @dst.push: render($a[$r]) } else { @dst.push: Any }
+            $bit = $bit +< 1 if $r + 1 < $stop;
+        }
+    }
+}
+
+#| Push a timestamp column whose unit varies per type: one closure per unit,
+#| built once per column rather than per value.
+my sub push-stamps(@dst, $a, Pointer $validity, uint64 $size,
+                   Int $per-sec, Int $digits --> Nil)
+{
+    push-rendered(@dst, $a, $validity, $size,
+                  -> Int $v --> Str { stamp-text($v, $per-sec, $digits) });
+}
+
+my sub push-times(@dst, $a, Pointer $validity, uint64 $size,
+                  Int $per-sec, Int $digits --> Nil)
+{
+    push-rendered(@dst, $a, $validity, $size,
+                  -> Int $v --> Str { time-text($v, $per-sec, $digits) });
+}
+
+my sub push-days(@dst, $a, Pointer $validity, uint64 $size --> Nil)
+{
+    push-rendered(@dst, $a, $validity, $size, &day-text);
+}
+
+#| Fill a DATE / TIMESTAMP / TIME column.
+#|
+#| The C shim renders the whole chunk in one call and the caller splits the
+#| joined text once, so the per-value cost is a Split element instead of a
+#| date decomposition plus a Str build plus a push: measured 10.5 us per
+#| TIMESTAMP through the Raku renderers against ~1 us through the shim.  The
+#| renderers above stay as the fallback for machines without a C compiler,
+#| and are what the tests compare DuckDB's own output against.
+my sub push-temporal(@dst, Pointer $data, Pointer $validity, uint64 $size,
+                     UInt $kind --> Nil)
+{
+    if $size {
+        with temporal-joiner() -> &join {
+            my Pointer $mask = $validity.defined ?? $validity !! Pointer;
+            my $joined = join($data, $mask, $size, $kind);
+            if $joined.defined {
+                @dst.append: |$joined;
+                return;
+            }
+        }
+    }
+
+    given $kind {
+        when TEMPORAL-DATE {
+            push-days(@dst, nativecast(CArray[int32], $data), $validity, $size);
+        }
+        when TEMPORAL-TS-US {
+            push-stamps(@dst, nativecast(CArray[int64], $data), $validity, $size,
+                        1_000_000, 6);
+        }
+        when TEMPORAL-TS-S {
+            push-stamps(@dst, nativecast(CArray[int64], $data), $validity, $size,
+                        1, 0);
+        }
+        when TEMPORAL-TS-MS {
+            push-stamps(@dst, nativecast(CArray[int64], $data), $validity, $size,
+                        1_000, 3);
+        }
+        when TEMPORAL-TS-NS {
+            push-stamps(@dst, nativecast(CArray[int64], $data), $validity, $size,
+                        1_000_000_000, 9);
+        }
+        when TEMPORAL-TIME-US {
+            push-times(@dst, nativecast(CArray[int64], $data), $validity, $size,
+                       1_000_000, 6);
+        }
+        when TEMPORAL-TIME-NS {
+            push-times(@dst, nativecast(CArray[int64], $data), $validity, $size,
+                       1_000_000_000, 9);
+        }
+    }
+}
 
 my sub push-values(@dst, $a, Pointer $validity, uint64 $size --> Nil)
 {
@@ -596,6 +826,13 @@ class DB::DuckDB::Result does DB::Result
         }
         elsif $tid == DUCKDB_TYPE_BOOLEAN {
             push-bools(@dst, nativecast(CArray[uint8], $data), $validity, $size);
+        }
+        # Temporal types are rendered from their integer payload instead of
+        # going through DuckDB's VARCHAR cast.  TIMESTAMP_TZ and TIMESTAMP_TZ_NS
+        # stay on the generic path on purpose: their text form carries the
+        # session time zone, which the raw count alone cannot reproduce.
+        elsif temporal-kind($tid) -> $kind {
+            push-temporal(@dst, $data, $validity, $size, $kind);
         }
         elsif $tid == DUCKDB_TYPE_DECIMAL && $lt.defined {
             # DECIMAL is stored as an unscaled integer plus a scale, so it can

@@ -40,6 +40,11 @@ sub dkd-varchar-join(Pointer $data, Pointer $validity, uint64 $n,
 sub dkd-string-layout(CArray[uint32] $out --> uint64)
     is native(&shim-library) is symbol('dkd_string_layout') { * }
 
+sub dkd-temporal-join(Pointer $data, Pointer $validity, uint64 $n,
+                      Pointer $out, uint64 $cap,
+                      uint32 $kind, uint8 $sep, uint8 $nullmark --> uint64)
+    is native(&shim-library) is symbol('dkd_temporal_join') { * }
+
 sub dkd-shim-abi(--> uint32)
     is native(&shim-library) is symbol('dkd_shim_abi') { * }
 
@@ -125,6 +130,55 @@ our sub join-varchar(Pointer $data, Pointer $validity, uint64 $n --> Mu)
 
     # NULL mapping costs one test per value, so it is skipped outright when
     # the joined text holds no NULL marker at all -- the common all-valid case.
+    if $flat.index($nul).defined {
+        my uint64 $i = 0;
+        while $i < $n {
+            my $v = @out[$i];
+            @out[$i] = Any if $v.chars == 1 && $v.ord == JOIN-NULL;
+            $i++;
+        }
+    }
+
+    @out.List;
+}
+
+#| Join `$n` rendered temporal values (DATE / TIMESTAMP / TIME) into one
+#| buffer and hand back the Split result: a List of Str (Any for NULL), in
+#| row order.
+#|
+#| `$kind` selects the interpretation of the raw vector data; the numbers
+#| match DKD_TEMPORAL_* in the C file and are spelled out in
+#| DB::DuckDB::Result, which is the only caller.
+#|
+#| Unlike join-varchar() there is no separator-conflict check to do: every
+#| rendered value is ASCII digits plus '-', ':', '.' or ' ', so a payload can
+#| never contain the separator.  Returns Nil only when the chunk has to be
+#| rendered some other way (no flat data pointer).
+our sub join-temporal(Pointer $data, Pointer $validity, uint64 $n,
+                      UInt $kind --> Mu)
+{
+    return () if $n == 0;
+
+    my uint64 $total = dkd-temporal-join($data, $validity, $n,
+        Pointer, 0, $kind, JOIN-SEP, JOIN-NULL);
+    return Nil if $total >= SEP-CONFLICT;
+
+    my Buf $buf = Buf.allocate($total || 1);
+    my uint64 $written = dkd-temporal-join($data, $validity, $n,
+        nativecast(Pointer, $buf), $total, $kind, JOIN-SEP, JOIN-NULL);
+    return Nil if $written >= SEP-CONFLICT;
+    return Nil unless $written == $total;
+
+    my Str $flat = $buf.decode('utf-8');
+    my Str $nul  = chr(JOIN-NULL);
+
+    my @out = $flat.split(chr(JOIN-SEP)).List;
+
+    # Str.split drops trailing empty strings; no rendered value is empty, so
+    # this only ever corrects a column the C side could not fill completely.
+    my uint64 $got = @out.elems;
+    while $got < $n { @out.push: ''; $got++ }
+
     if $flat.index($nul).defined {
         my uint64 $i = 0;
         while $i < $n {

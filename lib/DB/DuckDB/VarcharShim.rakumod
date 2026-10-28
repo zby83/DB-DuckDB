@@ -1,4 +1,4 @@
-﻿#| Locate -- and if necessary compile -- the VARCHAR unpacking shim described
+#| Locate -- and if necessary compile -- the VARCHAR unpacking shim described
 #| in resources/duckdb-varchar-shim.c.
 #|
 #| The shim is a self contained C file: it does not include duckdb.h and does
@@ -49,7 +49,7 @@ sub shim-target(--> IO::Path)
 #| ABI of the entry points this driver expects.  Bumped together with
 #| DKD_SHIM_ABI in the C file; a cached library built from an older source is
 #| rebuilt instead of being loaded and then failing on a missing symbol.
-our constant SHIM-ABI = 2;
+our constant SHIM-ABI = 4;
 
 #| Stamp recording which ABI the cached library was built for.  It exists
 #| because the mtime comparison below cannot be trusted: this Rakudo returns

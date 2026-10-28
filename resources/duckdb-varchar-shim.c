@@ -1,4 +1,4 @@
-﻿/* duckdb-varchar-shim.c -- bulk unpacker for DuckDB VARCHAR vectors.
+/* duckdb-varchar-shim.c -- bulk unpacker for DuckDB VARCHAR vectors.
  *
  * Why
  * ===
@@ -211,8 +211,9 @@ typedef union {
 
 /* Bumped whenever an entry point is added or its contract changes, so a
  * driver that finds an older .dll in the cache can stop trusting it instead
- * of dying on a missing symbol.  Version 2 added dkd_varchar_join(). */
-#define DKD_SHIM_ABI 2
+ * of dying on a missing symbol.  Version 2 added dkd_varchar_join(),
+ * version 3 added dkd_temporal_join(). */
+#define DKD_SHIM_ABI 4
 
 DKD_EXPORT uint32_t dkd_shim_abi(void)
 {
@@ -458,3 +459,200 @@ DKD_EXPORT uint64_t dkd_string_layout(uint32_t *out)
     }
     return (uint64_t)sizeof(probe);
 }
+
+/* ------------------------------------------------------------------------
+ * Temporal rendering
+ *
+ * Why
+ * ===
+ * DuckDB turns a DATE or a TIMESTAMP into text by materialising a Value and
+ * running it through its VARCHAR cast, which goes through ICU for timestamps.
+ * Measured from Raku on a 20k row column: ~6 us per DATE and ~240 us per
+ * TIMESTAMP, i.e. the text form costs hundreds of times more than the int64
+ * it was built from.  The layout is arithmetic, so it is done here instead:
+ * a DATE is an int32 day count since 1970-01-01, a TIMESTAMP an int64 count
+ * of its own unit since the same epoch, a TIME an int64 count since midnight.
+ *
+ * The output is byte-identical to DuckDB's own rendering, including the
+ * "(BC)" suffix for dates before year 1 and the trailing zeros that DuckDB
+ * drops from the fractional part of a time.
+ *
+ * Values are written with a one byte separator between them, the shape
+ * dkd_varchar_join() already produces, so the Raku side pays one Split for
+ * the whole chunk instead of one Str per value.
+ * ---------------------------------------------------------------------- */
+
+/* Codes start at 1 so that a zeroed `kind` argument is never a valid one and
+ * the Raku side can test the returned code for truth instead of comparing
+ * against a sentinel. */
+#define DKD_TEMPORAL_DATE          1u
+#define DKD_TEMPORAL_TIMESTAMP_US  2u
+#define DKD_TEMPORAL_TIMESTAMP_S   3u
+#define DKD_TEMPORAL_TIMESTAMP_MS  4u
+#define DKD_TEMPORAL_TIMESTAMP_NS  5u
+#define DKD_TEMPORAL_TIME_US       6u
+#define DKD_TEMPORAL_TIME_NS       7u
+
+/* Floor division: C truncates toward zero, the calendar algorithms below
+ * assume the quotient rounds down (a pre-epoch value must split into a whole
+ * day plus a non-negative time of day). */
+static int64_t dkd_floor_div(int64_t a, int64_t b)
+{
+    int64_t q = a / b;
+    if (a % b && ((a < 0) != (b < 0))) q--;
+    return q;
+}
+
+/* Day count since 1970-01-01 -> proleptic Gregorian (year, month, day).
+ * Howard Hinnant's civil_from_days. */
+static void dkd_civil(int64_t z, int64_t *py, int *pm, int *pd)
+{
+    int64_t u   = z + 719468;
+    int64_t era = dkd_floor_div(u, 146097);
+    int64_t doe = u - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp  = (5 * doy + 2) / 153;
+    int64_t d   = doy - (153 * mp + 2) / 5 + 1;
+    int64_t m   = mp < 10 ? mp + 3 : mp - 9;
+    *py = yoe + era * 400 + (m <= 2 ? 1 : 0);
+    *pm = (int)m;
+    *pd = (int)d;
+}
+
+/* Write `v` in decimal, zero padded to at least `width` digits. */
+static char *dkd_put_uint(char *p, uint64_t v, int width)
+{
+    char tmp[24];
+    int n = 0;
+    do { tmp[n++] = (char)('0' + (int)(v % 10)); v /= 10; } while (v);
+    while (n < width) tmp[n++] = '0';
+    while (n) *p++ = tmp[--n];
+    return p;
+}
+
+/* 'YYYY-MM-DD', with DuckDB's "(BC)" suffix for dates before year 1. */
+static char *dkd_put_date(char *p, int64_t day)
+{
+    int64_t y;
+    int m, d;
+    dkd_civil(day, &y, &m, &d);
+    p = dkd_put_uint(p, (uint64_t)(y <= 0 ? 1 - y : y), 4);
+    *p++ = '-'; p = dkd_put_uint(p, (uint64_t)m, 2);
+    *p++ = '-'; p = dkd_put_uint(p, (uint64_t)d, 2);
+    if (y <= 0) { memcpy(p, " (BC)", 5); p += 5; }
+    return p;
+}
+
+/* 'HH:MM:SS' plus a fractional part when `frac` is non-zero.  The fraction is
+ * zero padded to `digits` and then trimmed at the right end, which is what
+ * DuckDB does: 0.100000 prints as .1, 0.000001 stays .000001. */
+static char *dkd_put_clock(char *p, int64_t secs, int64_t frac, int digits)
+{
+    char fb[16];
+    int i, len;
+
+    p = dkd_put_uint(p, (uint64_t)(secs / 3600), 2);
+    *p++ = ':'; p = dkd_put_uint(p, (uint64_t)((secs / 60) % 60), 2);
+    *p++ = ':'; p = dkd_put_uint(p, (uint64_t)(secs % 60), 2);
+
+    if (digits <= 0 || frac == 0) return p;
+    if (frac < 0) frac = -frac;
+    if (digits > 15) digits = 15;
+    for (i = digits - 1; i >= 0; i--) {
+        fb[i] = (char)('0' + (int)(frac % 10));
+        frac /= 10;
+    }
+    for (len = digits; len > 0 && fb[len - 1] == '0'; len--) ;
+    if (len) { *p++ = '.'; memcpy(p, fb, (size_t)len); p += len; }
+    return p;
+}
+
+static char *dkd_put_stamp(char *p, int64_t v, int64_t per_sec, int digits)
+{
+    int64_t secs = dkd_floor_div(v, per_sec);
+    int64_t frac = v - secs * per_sec;
+    int64_t days = dkd_floor_div(secs, 86400);
+    int64_t tod  = secs - days * 86400;
+    p = dkd_put_date(p, days);
+    *p++ = ' ';
+    return dkd_put_clock(p, tod, frac, digits);
+}
+
+static char *dkd_put_time(char *p, int64_t v, int64_t per_sec, int digits)
+{
+    int64_t secs = v / per_sec;
+    return dkd_put_clock(p, secs, v - secs * per_sec, digits);
+}
+
+/* Join `n` rendered temporal values with `sep` between them, NULL rows
+ * written as the byte `nullmark`.  Same contract as dkd_varchar_join():
+ * pass out = NULL (or a short `cap`) to size, call again to fill.  The
+ * returned count is the number of bytes the joined form needs, and it never
+ * collides with DKD_NOT_FLAT, so a refusal is unambiguous. */
+DKD_EXPORT uint64_t dkd_temporal_join(const void *data,
+                                      const uint64_t *validity,
+                                      uint64_t n,
+                                      char *out, uint64_t cap,
+                                      uint32_t kind, uint8_t sep,
+                                      uint8_t nullmark)
+{
+    const int64_t *v64 = (const int64_t *)data;
+    const int32_t *v32 = (const int32_t *)data;
+    uint64_t total = 0;
+    uint64_t i;
+
+    if (n == 0) return 0;
+    if (!data) return DKD_NOT_FLAT;
+    if (kind > DKD_TEMPORAL_TIME_NS) return DKD_NOT_FLAT;
+
+    for (i = 0; i < n; i++) {
+        char tmp[64];
+        char *end;
+        uint64_t len;
+        int is_null = validity ? !((validity[i >> 6] >> (i & 63)) & 1) : 0;
+
+        if (i) {
+            if (out && total < cap) out[total] = (char)sep;
+            total += 1;
+        }
+
+        if (is_null) {
+            if (out && total < cap) out[total] = (char)nullmark;
+            total += 1;
+            continue;
+        }
+
+        switch (kind) {
+        case DKD_TEMPORAL_DATE:
+            end = dkd_put_date(tmp, (int64_t)v32[i]);
+            break;
+        case DKD_TEMPORAL_TIMESTAMP_US:
+            end = dkd_put_stamp(tmp, v64[i], 1000000, 6);
+            break;
+        case DKD_TEMPORAL_TIMESTAMP_S:
+            end = dkd_put_stamp(tmp, v64[i], 1, 0);
+            break;
+        case DKD_TEMPORAL_TIMESTAMP_MS:
+            end = dkd_put_stamp(tmp, v64[i], 1000, 3);
+            break;
+        case DKD_TEMPORAL_TIMESTAMP_NS:
+            end = dkd_put_stamp(tmp, v64[i], 1000000000, 9);
+            break;
+        case DKD_TEMPORAL_TIME_US:
+            end = dkd_put_time(tmp, v64[i], 1000000, 6);
+            break;
+        default: /* DKD_TEMPORAL_TIME_NS */
+            end = dkd_put_time(tmp, v64[i], 1000000000, 9);
+            break;
+        }
+
+        len = (uint64_t)(end - tmp);
+        if (out && total + len <= cap && len <= sizeof tmp) {
+            memcpy(out + total, tmp, (size_t)len);
+        }
+        total += len;
+    }
+    return total;
+}
+

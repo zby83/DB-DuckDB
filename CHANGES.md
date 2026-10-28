@@ -15,6 +15,35 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.6.9 - 2026-10-29
+
+### Changed
+
+* **DATE / TIMESTAMP / TIMESTAMP_S / TIMESTAMP_MS / TIMESTAMP_NS / TIME / TIME_NS are decoded
+  from their integer payload instead of DuckDB's VARCHAR cast.** They used to come back as the
+  text DuckDB formatted for each value; they are now rendered from the int32 day count (DATE)
+  and the int64 counters (the rest), which removes DuckDB's per-value formatting *and* Raku's
+  per-value string assembly. Measured on 1M rows: DATE 8.35 → 1.60 µs/value (5.2×),
+  TIMESTAMP 22.22 → 1.68 µs/value (13.2×), TIME 5.23 → 1.67 µs/value (3.1×), and a three column
+  `.arrays` read 43.34 → 6.95 µs/row (6.2×).  The column contract is unchanged: the values are
+  still `Str`, and `TIMESTAMP_TZ` / `TIMESTAMP_TZ_NS` still come from DuckDB because their text
+  carries the session time zone.
+
+### Added
+
+* `dkd_temporal_join` in `duckdb-varchar-shim.c` renders a whole chunk of temporary values into
+  one separator-joined buffer (ABI 4).  Without a C compiler the driver falls back to the pure
+  Raku renderers and produces byte identical output; `DB_DUCKDB_NO_TEMPORAL_SHIM=1` forces that
+  fallback.
+* `t/12-temporal.rakutest` and `t/temporal-digest.raku` pin the rendering against DuckDB's own
+  VARCHAR cast, including pre-epoch dates (the `(BC)` suffix), `24:00:00`, fractional seconds
+  that end in zeros, the extreme timestamp, NULLs, the lazy column view and all seven type ids.
+
+### Fixed
+
+* Temporal kind codes shared between C and Raku now start at 1.  A zero code is false in Raku,
+  so a `DATE` (coded 0 in the first cut) silently fell back to the generic per-value decoder.
+
 ## 0.6.8 - 2026-10-28
 
 ### Fixed
