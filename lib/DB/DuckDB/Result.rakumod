@@ -12,28 +12,66 @@ use nqp;
 # could not be compiled, and that must not take the whole driver down: the
 # per-value decoder remains a correct fallback.
 my $varchar-unpacker;
+my $varchar-joiner;
 my Bool $varchar-probed = False;
 
-sub varchar-unpacker()
+#| Load the shim module once and cache both entry points.
+sub probe-varchar-shim(--> Nil)
 {
-    return $varchar-unpacker if $varchar-probed;
+    return if $varchar-probed;
     $varchar-probed = True;
 
     # Escape hatch, also used by the tests to compare both code paths.
     if %*ENV<DB_DUCKDB_NO_VARCHAR_SHIM> {
-        return $varchar-unpacker = Nil;
+        $varchar-unpacker = Nil;
+        $varchar-joiner    = Nil;
+        return;
     }
 
-    $varchar-unpacker = (try {
+    # The join path can be disabled on its own as well: it is the newer of the
+    # two, and tests pin both halves against each other.
+    my Bool $allow-join = !%*ENV<DB_DUCKDB_NO_VARCHAR_JOIN>;
+
+    my $found = (try {
         my $mod = (require ::('DB::DuckDB::VarcharShim::Native'));
         # The shim declares its entry points with `our sub`, so they live in
         # the module's WHO table under their sigil-prefixed name.  Looking the
         # symbol up by name would work too but yields a soft Failure when the
         # module was precompiled with an older revision, which then blows up
         # later inside a DESTROY -- so probe the table and check it is Callable.
-        my $sub = $mod.WHO<&unpack-varchar>;
-        $sub.defined && $sub ~~ Callable ?? $sub !! Nil;
+        my $pick = -> $name {
+            my $sub = $mod.WHO{$name};
+            $sub.defined && $sub ~~ Callable ?? $sub !! Nil;
+        };
+
+        # A cached .dll built by an older driver may be missing the newer
+        # entry points.  shim-abi() says what it supports; when the probe is
+        # absent entirely the library predates the ABI counter, so the join
+        # path is off and only the offset-table unpacker is trusted.
+        my $abi = 1;
+        if $mod.WHO<&shim-abi>.defined {
+            $abi = (try { $mod.WHO<&shim-abi>() }) // 1;
+        }
+        {
+            unpack => $pick('&unpack-varchar'),
+            join   => ($abi >= 2 ?? $pick('&join-varchar') !! Nil),
+        };
     }) // Nil;
+    $varchar-unpacker = ($found.defined ?? $found<unpack> !! Nil) // Nil;
+    $varchar-joiner   = $allow-join && $found.defined
+        ?? ($found<join> // Nil) !! Nil;
+}
+
+#| The separator-joined VARCHAR decoder (one decode, one split per chunk).
+sub varchar-joiner()
+{
+    probe-varchar-shim();
+    $varchar-joiner;
+}
+
+sub varchar-unpacker()
+{
+    probe-varchar-shim();
     $varchar-unpacker;
 }
 
@@ -500,11 +538,25 @@ class DB::DuckDB::Result does DB::Result
         my Bool $done = self!decode-into(@dst, $data, $tid, $validity, $size, $lt);
 
         # VARCHAR is the one type whose per-value cost is dominated by string
-        # assembly rather than by boxing, so it goes through the C shim:
-        # one buffer, one offset table, one slice per value.
+        # assembly rather than by boxing, so it goes through the C shim.
+        # Two shim strategies, cheapest first:
+        #   join  -- one buffer with 0x01 between values, one decode, one
+        #            split: no per-value work at all on the Raku side.
+        #   unpack -- one buffer plus an offset table, one slice per value;
+        #            the fallback for non-flat vectors and for payloads that
+        #            contain the separator bytes.
         if !$done && $tid == DUCKDB_TYPE_VARCHAR {
+            my Pointer $mask = $validity.defined ?? $validity !! Pointer;
+
+            with varchar-joiner() -> &join {
+                my $joined = join($data, $mask, $size);
+                if $joined.defined {
+                    @dst.append: |$joined;
+                    return;
+                }
+            }
+
             with varchar-unpacker() -> &unpack {
-                my Pointer $mask = $validity.defined ?? $validity !! Pointer;
                 my $unpacked = unpack($data, $mask, $size);
                 # Nil means the shim refused: the chunk vector is not flat
                 # (dictionary/selection vector), so read it value by value.

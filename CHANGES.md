@@ -15,6 +15,44 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.6.5 - 2026-10-28
+
+### Added
+
+* **VARCHAR decoding is one decode plus one split per chunk.** The C shim grew
+  `dkd_varchar_join`, which concatenates the payloads of a vector into a single
+  buffer with a `0x01` separator between values and a `0x02` marker for NULLs.
+  `join-varchar` then decodes that buffer once and splits it, instead of reading
+  an offset/length pair and slicing out one substring per value.  NULL rows come
+  back as `Any`, so the marker never reaches the caller.  Trailing empty strings
+  are padded explicitly because `Str.split` drops them.  When a payload really
+  contains `0x01` or `0x02`, the C side reports a conflict and the decoder falls
+  back to the per-value path, so hostile data still round-trips exactly.
+* `t/10-varchar-join.rakutest` covers the join path, the two fallback switches
+  (`DB_DUCKDB_NO_VARCHAR_JOIN`, `DB_DUCKDB_NO_VARCHAR_SHIM`), empty strings,
+  embedded NULs, multibyte text and payloads containing the separator bytes.
+
+### Changed
+
+* **Multibyte VARCHAR no longer decodes one `subbuf` per value.** `unpack-varchar`
+  keeps its ASCII fast path (decode once, slice by byte offset), but a column
+  that is not pure ASCII is now handed to `join-varchar` instead.  On 200k rows
+  that is 5.14 us -> 1.27 us per value; the per-value loop survives only as the
+  last resort for vectors the join refuses.
+* **A whole-column read of a lazy column decodes straight into the result.** It
+  used to build a 2048-element `List` per segment and copy it into the output, so
+  every value was touched three times.  Uncached segments now decode into the
+  caller's array directly and the per-segment cache holds only what `at()` and
+  `slice()` asked for.  That removes the ~16% penalty the 0.6.4 note mentioned:
+  at 1M rows a lazy VARCHAR read is now at parity with, or slightly faster than,
+  eager `column()` (0.82 / 1.05 / 0.91 us per value for short / long / multibyte,
+  against 0.85 / 1.28 / 0.98 eager).
+
+### Removed
+
+* The temporary `DB_DUCKDB_SHIM_TRACE` hook in the shim loader, used to bisect a
+  crash during the join work.
+
 ## 0.6.4 - 2026-10-28
 
 ### Changed

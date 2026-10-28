@@ -1,0 +1,163 @@
+use Test;
+use DB::DuckDB;
+use DB::DuckDB::VarcharShim;
+
+# Tests for the separator-joined VARCHAR decoder (dkd_varchar_join).
+#
+# The join path packs a whole chunk into one buffer with 0x01 between values
+# and 0x02 for NULL, so Raku can decode and split once per chunk instead of
+# once per value.  Everything here checks the three corners that design
+# creates: payloads that collide with the separator, empty values at the end
+# of a chunk (a plain split would drop them), and agreement with the two
+# older decode paths.
+
+my $db-file = $*TMPDIR.add("db-duckdb-varchar-join-{$*PID}.duckdb");
+LEAVE { $db-file.unlink if $db-file.e }
+
+my $db = DB::DuckDB.new(path => $db-file.absolute);
+LEAVE { $db.finish }
+
+my $shim = shim-active();
+
+# ---------------------------------------------------------------- ABI probe
+if $shim {
+    my $mod = try { require ::('DB::DuckDB::VarcharShim::Native') };
+    # require returns a package (a type object), which is never .defined; the
+    # useful signal is that it has a namespace to look symbols up in.
+    ok $mod.^name eq 'DB::DuckDB::VarcharShim::Native', 'shim module loads';
+    ok $mod.WHO<&join-varchar>.defined, 'join-varchar entry point is present';
+
+    my $abi = $mod.WHO<&shim-abi>.defined ?? $mod.WHO<&shim-abi>() !! 0;
+    is $abi, DB::DuckDB::VarcharShim::SHIM-ABI,
+        'library ABI matches what the driver expects';
+    ok $abi >= 2, 'ABI is at least 2, so the join path is trusted';
+
+    my $stamp = $*HOME.IO.add('.local/share/DB-DuckDB/libduckdb-varchar-shim.abi');
+    if %*ENV<DB_DUCKDB_SHIM_CACHE> {
+        $stamp = %*ENV<DB_DUCKDB_SHIM_CACHE>.IO.add('libduckdb-varchar-shim.abi');
+    }
+    if %*ENV<DB_DUCKDB_VARCHAR_SHIM> {
+        skip 'explicit shim supplied, no build stamp to check', 1;
+    }
+    else {
+        ok $stamp.e && $stamp.slurp.trim eq DB::DuckDB::VarcharShim::SHIM-ABI.Str,
+            'cache stamp records the ABI the library was built for';
+    }
+}
+else {
+    skip 'no C compiler available, shim build skipped', 5;
+}
+
+# -------------------------------------------------- hostile payloads survive
+$db.execute('create table h (id integer, s varchar)');
+
+my @literal = (
+    "\x01",            # separator alone
+    "\x02",            # NULL marker alone
+    'a' ~ "\x01" ~ 'b',  # separator in the middle
+    'a' ~ "\x02" ~ 'b',  # NULL marker in the middle
+    "\x01\x02\x01",    # both, repeated
+    '',                # empty
+    '',                # two empties in a row
+    'plain',
+    'trailing empty follows',  # followed by '' below
+    '',
+    '中文' ~ "\x01" ~ '混合',
+    'x' x 300,         # far beyond the inlined limit
+    'é' x 200,         # multibyte, out of line
+);
+
+my $id = 0;
+for @literal -> $v {
+    $db.execute('insert into h values (?, ?)', ++$id, $v);
+}
+
+# NUL bytes cannot travel through a bound parameter: the binder treats the
+# value as a C string and stops at the NUL (measured: binding "a\0b" stores
+# length 1, while a literal SQL 'a' || chr(0) || 'b' stores length 3).  These
+# rows therefore go in through SQL, which also proves the decoders keep NULs.
+$db.execute(q{insert into h values (9001, 'a' || chr(0) || 'b')});
+$db.execute(q{insert into h values (9002, chr(0))});
+
+$db.execute('insert into h values (?, NULL)', 9999);
+
+my @got = $db.query('select id, s from h order by id').column(1);
+
+is @got.elems, @literal.elems + 3, 'every row came back';
+
+for @literal.kv -> $i, $v {
+    is-deeply @got[$i], $v, "hostile payload #{$i + 1} round-trips exactly";
+}
+
+is-deeply @got[*-3], 'a' ~ "\0" ~ 'b', 'NUL inside a value survives decoding';
+is-deeply @got[*-2], "\0", 'value that is only a NUL byte';
+is-deeply @got[*-1], Any, 'NULL row still maps to Any';
+
+# The trailing empty values are the interesting case for a split() based
+# decoder: a naive implementation either drops them or fuses them with the
+# previous value.
+is-deeply @got[5], '', 'first empty string';
+is-deeply @got[6], '', 'consecutive empty strings';
+is-deeply @got[9], '', 'empty string right before a long value';
+is-deeply @got[10], '中文' ~ "\x01" ~ '混合', 'multibyte value containing 0x01';
+
+# ------------------------------------------------------- the three decoders
+if $shim {
+    my $exe    = $*EXECUTABLE.absolute;
+    my $script = $?FILE.IO.parent.add('varchar-join-digest.raku').absolute;
+
+    sub run-digest(*%env --> Str) {
+        my %e = %*ENV;
+        %e{$_}:delete for %env.keys;
+        %e{$_} = %env{$_} for %env.keys;
+        my $proc = run($exe, '-Ilib', $script, :out, :err, :env(%e));
+        my $out  = $proc.out.slurp(:close);
+        my $err  = $proc.err.slurp(:close);
+        is $proc.exitcode, 0, "digest script exits cleanly ({ %env.raku })" or diag $err;
+        $out;
+    }
+
+    my $joined  = run-digest();
+    my $unpacked = run-digest(DB_DUCKDB_NO_VARCHAR_JOIN => '1');
+    my $pure     = run-digest(DB_DUCKDB_NO_VARCHAR_SHIM => '1');
+
+    ok $joined.chars > 0, 'join digest is not empty';
+    is $joined, $unpacked, 'join path agrees with the offset table path';
+    is $joined, $pure,     'join path agrees with the pure Raku decoder';
+
+    # A guard rail: if the join entry point silently stopped being used the
+    # two runs above would trivially match, so check the digest itself shows
+    # the hostile values rather than mojibake or truncation.
+    ok $joined.contains('view-eqv=True'), 'lazy column view matches the eager decode';
+    ok $joined.contains('nulls='), 'digest reports NULL counts';
+}
+else {
+    skip 'no C compiler available, cross path comparison skipped', 5;
+}
+
+# --------------------------------------------------- lazy view over NULLs
+my $bulk = $db.execute(q:to/SQL/);
+    insert into h
+    select 10000 + i,
+           case i % 4
+             when 0 then NULL
+             when 1 then ''
+             when 2 then 'chunk' || i
+             else 'pay' || chr(1) || i
+           end
+      from range(1, 2001) t(i)
+    SQL
+
+# column-views() has to be the first reader on a result, so the eager column
+# and the lazy view are read from two separate queries.
+my $eager = $db.query('select id, s from h order by id').column(1);
+my $view  = $db.query('select id, s from h order by id').column-view(1);
+
+is $view.elems, $eager.elems, 'view width matches the eager column';
+is $view.count, $eager.grep(*.defined).elems, 'view non-NULL count matches';
+is-deeply $view.to-list.List, $eager.List, 'view decodes to the same values';
+is-deeply $view.at(0), $eager[0], 'view at() first row';
+is-deeply $view.at($view.elems - 1), $eager.tail, 'view at() last row';
+is-deeply $view.slice(3, 5).to-list.List, $eager[3 .. 7].List, 'view slice';
+
+done-testing;

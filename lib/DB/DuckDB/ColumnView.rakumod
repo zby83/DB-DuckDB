@@ -1,4 +1,4 @@
-#| A zero-copy, column oriented view over a materialised result.
+﻿#| A zero-copy, column oriented view over a materialised result.
 #|
 #| Why
 #| ===
@@ -343,10 +343,29 @@ class DB::DuckDB::ColumnView
     }
 
     #| Every value of a lazy column, segment by segment.
+    #|
+    #| Segments already decoded for at()/slice() are copied from the cache;
+    #| the rest are decoded straight into @out instead of going through
+    #| !ensure-seg, because that would build a 2048-element List for each
+    #| segment and then copy it again into @out.  A whole-column read does not
+    #| need a second copy of values it is about to keep, and it does not
+    #| populate the segment cache -- the caller now holds the values.
     method !lazy-all(--> List)
     {
         my @out;
-        for ^@!chunks.elems -> int $s { @out.append: |self!ensure-seg($s) }
+        my uint64 $s = 0;
+        my uint64 $n = @!chunks.elems;
+        while $s < $n {
+            my $cached = @!dec[$s];
+            if $cached.defined {
+                @out.append: |$cached;
+            }
+            else {
+                my uint64 $size = @!rows[$s];
+                $!result.decode-column-into(@out, @!chunks[$s], $!index, $size);
+            }
+            $s++;
+        }
         @out.List;
     }
 

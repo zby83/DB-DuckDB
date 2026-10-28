@@ -46,6 +46,18 @@ sub shim-target(--> IO::Path)
     cache-dir.add('libduckdb-varchar-shim' ~ native-ext());
 }
 
+#| ABI of the entry points this driver expects.  Bumped together with
+#| DKD_SHIM_ABI in the C file; a cached library built from an older source is
+#| rebuilt instead of being loaded and then failing on a missing symbol.
+our constant SHIM-ABI = 2;
+
+#| Stamp recording which ABI the cached library was built for.  It exists
+#| because the mtime comparison below cannot be trusted: this Rakudo returns
+#| a negative Instant for some files (measured: -1.97 for a file written
+#| minutes ago), which made `out.modified >= src.modified` true for a library
+#| that predated the source by hours.
+sub abi-stamp(--> IO::Path) { cache-dir.add('libduckdb-varchar-shim.abi') }
+
 #| Compilers to try, in order.  An explicit DB_DUCKDB_CC / CC wins, then the
 #| usual names on PATH, then the toolchain locations that are commonly on
 #| Windows boxes but never on PATH.
@@ -89,7 +101,16 @@ sub build-shim(--> IO::Path)
     return IO::Path unless $src.defined;
 
     my $out = shim-target();
-    return $out if $out.e && $out.modified >= $src.modified;
+    my $stamp = abi-stamp();
+
+    # Up to date only when the library exists *and* was built for the current
+    # ABI.  The stamp is written after a successful compile, so a library left
+    # behind by an older revision of this driver (or by a failed build) is
+    # rebuilt rather than loaded with symbols that no longer match.
+    if $out.e && $stamp.e {
+        my $built = try { $stamp.slurp.trim } // '';
+        return $out if $built eq SHIM-ABI.Str;
+    }
 
     $out.parent.mkdir unless $out.parent.e;
 
@@ -108,7 +129,10 @@ sub build-shim(--> IO::Path)
             $proc.exitcode == 0;
         } // False;
 
-        return $out if $ok && $out.e;
+        if $ok && $out.e {
+            try { $stamp.spurt: SHIM-ABI.Str ~ "\n" }
+            return $out;
+        }
     }
 
     note "DB::DuckDB::VarcharShim: no working C compiler found; VARCHAR "
