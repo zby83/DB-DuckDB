@@ -366,8 +366,11 @@ owned chunk 句柄，首次访问该段才 `decode-column-into` 并缓存；`to-
 
 对照：eager `column-arrays` 三列强制物化 7.2 s。
 
-要点：**收益来自"没读的列不付钱"，不来自"读得更快"**。读单个 VARCHAR 列 `to-list` 3.2 s，比 eager 单列 2.8 s 慢约 16%
-（逐段解码比一次性解码多了 489 次分派与列表拼接）；BIGINT 列 `to-list` 0.97 s 与 eager 1.01 s 持平。
+要点：**收益来自"没读的列不付钱"，不来自"读得更快"**。改造过程中读单个 VARCHAR 列 `to-list` 3.2 s，比 eager 单列 2.8 s
+慢约 16%（逐段解码比一次性解码多了 489 次分派与列表拼接）；BIGINT 列 `to-list` 0.97 s 与 eager 1.01 s 持平。
+
+> 那 16% 属于"逐段 `!ensure-seg` 建 List 再拼接"的过渡版本；0.6.4 最终实现改走 `!lazy-all` 直解进 `@out` 后已不存在，
+> 0.6.8 复测惰性路径反而略快（见 7.7-A）。该数字保留作改造过程记录，**勿再当现状引用**。
 
 ### 7.4 顺带修掉的两个真实缺陷
 
@@ -393,7 +396,58 @@ owned chunk 句柄，首次访问该段才 `decode-column-into` 并缓存；`to-
 - **审查规则**：列视图类里任何"为了少写一行"的数组拷贝都会进入每值成本，新增访问器要按这条过一遍。
 - 待办（0.6.7 已补齐）：~~Arrow 直通~~（0.6.6）、~~并行粒度细化~~、~~流式双缓冲~~——清单里的 P1/P2 项至此清空，
   只剩 P3 写入再压（已判定收益不抵复杂度，主动搁置）。
-- 新增小项：VARCHAR 分段解码的 ~16% 折损，可用"跨段合并解码"（一次解多段）削平。
+- ~~新增小项：VARCHAR 分段解码的 ~16% 折损，可用"跨段合并解码"（一次解多段）削平。~~
+  2026-10-28 实测否决（7.7-A）：该 16% 已随 0.6.4 的实现更换消失，现差异在 ±1% 到 −7% 之间，
+  且合并解码需先 memcpy 成连续缓冲，净收益为负。
+
+### 7.7 两项遗留候选的实测否决（2026-10-28）
+
+7.6 留了两个"还能再压一压"的候选，各做一次针对性实测，结论都是不做。
+
+#### A. VARCHAR 跨段合并解码 —— 不做
+
+动机：7.3 当年逐段解码比整列慢 16%，设想把相邻段合并成一次 `decode` 把 16% 削平。
+
+实测（1M 行，`bench-varchar-shapes.raku`，best-of 3，已扣掉同扫描的整数列成本）：
+
+| 列形状 | eager µs/值 | view µs/值 | view 相对 |
+|---|---:|---:|---:|
+| short（2 字符） | 0.95 | 0.96 | +1% |
+| long（91 字符） | 1.33 | 1.25 | **−6%** |
+| mb（中文，5 字符） | 1.13 | 1.05 | **−7%** |
+
+惰性路径已不比 eager 慢：长字符串反而略快，因为 `!lazy-all` 直接解进 `@out`，省掉 eager 的中间数组。
+16% 是"逐段 `!ensure-seg` 建 List 再拼接"过渡版本的遗留数字，0.6.4 换实现后即消失——没有 16% 可回收。
+而合并解码还得先把各段 char 数据 memcpy 进一块连续缓冲（1M × 91 字符 ≈ 91 MB/列），净收益为负。**否决。**
+
+#### B. 惰性 views 的内存缓升 —— 无泄漏，不做
+
+用新探针（见 C）跑 200k 行 × 3 列，每轮建视图并把三列全部 `to-list` 出来，200 轮，外部 500 ms 采一次：
+
+| 路径 | 采样 | 首值 | 斜率 前/中/后三段 | 后段 r² | 平台（后 80%，带宽） |
+|---|---:|---:|---|---:|---|
+| views | 276 点 / 141.6 s | 17.3 MB | 177.2 / 44.2 / 30.0 MB/min | 0.07 | 682–965 MB（284） |
+| chunks 对照 | 800 点 / 411.2 s | 15.4 MB | 11.6 / 7.2 / 2.1 MB/min | 0.01 | 404–615 MB（211） |
+
+两条路径同一个形状：先爬到平台，之后在宽区间里锯齿——斜率逐段衰减、后段 r²≈0，后段 47 s 只涨 23 MB（带宽的 8%）。
+反证同前：三列 × 98 块若每轮漏块，200 轮就是 GB 级，实测平台不到 1 GB。
+结论：Rakudo GC 高水位 + DuckDB 分配延迟回收，不是原生泄漏，没有可优化项。**否决。**
+
+#### C. 旧探针作废，换一对能跑的
+
+`probe-views-gc.raku`（`nqp::collectgarbage` 在 Rakudo 2026.09 不存在，编译期就 SORRY）、
+`probe-views-scale.raku` / `probe-views-variants.raku`（`$chunk.rows`，而 `Chunk` 只有
+`column-count` / `column-view` / `columns` / `row` / `to-rows`）——三个脚本一个都跑不起来，
+此前流传的"0.05 MB/轮"就出自第一个，数据不可信。三个已删，替以：
+
+```
+raku -Ilib tools/perf/probe-views-rss.raku          # 只干活 + 打 round N 心跳
+powershell -File tools/perf/probe-views-rss.ps1 -Rows 200000 -Rounds 200 [-Path chunks]
+```
+
+- Raku 侧只管干活并打心跳，`-Path views|chunks` 切换被测路径；
+- RSS 由 PowerShell 侧外部采样 `WorkingSet64`，算整体/分三段斜率、平台带宽、后段 r²，输出 CSV 并给判读。
+  采样必须放外部：从 Rakudo 里再拉 PowerShell 子进程会把父控制台打成一堆 CLIXML。
 
 ---
 
@@ -405,6 +459,9 @@ raku -Ilib tools/perf/bench-write.raku <sql|prepared|insert-rows|exec-many|appen
 
 # P0-3 / P0-4 回归（写入路径 + 会话参数）
 raku -Ilib tools/perf/regress-p03-p04.raku
+
+# 惰性视图的内存曲线（外部采样，paths: views|chunks）
+powershell -File tools/perf/probe-views-rss.ps1 -Rows 200000 -Rounds 200
 ```
 
 > 早期一次性探针（`probe3/6/7` 等）已随调试残留清理，基线数据见上文表格。
