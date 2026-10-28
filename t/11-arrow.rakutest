@@ -1,0 +1,54 @@
+﻿use v6.d;
+use Test;
+use NativeCall;
+use DB::DuckDB;
+use DB::DuckDB::Arrow;
+
+my constant JP = "\x[65E5]\x[672C]\x[8A9E]";   # three CJK code points, 9 bytes
+
+my $db = DB::DuckDB.new;
+my $conn = $db.connect;
+
+$conn.execute(q:to/SQL/);
+CREATE TABLE wide AS
+SELECT i::BIGINT          AS id,
+       (i * 0.5)::DOUBLE  AS v,
+       'row-' || i::VARCHAR AS s,
+       (i % 2 = 0)        AS flag,
+       CASE WHEN i % 3 = 0 THEN NULL ELSE i END::BIGINT AS maybe,
+       [i, i * 10]::BIGINT[] AS lst,
+       {'a': i::BIGINT} AS st
+FROM range(10000) tbl(i)
+SQL
+
+my $res = $conn.query('SELECT id, v, s, flag, maybe, lst, st FROM wide');
+
+plan 13;
+
+my $c0 = arrow-chunk($res, 0);
+is $c0.columns, 7, 'chunk has one child per column';
+is $c0.length, 2048, 'standard vector size chunk';
+is-deeply $c0.column(0).ints[^3], (0, 1, 2), 'BIGINT zero copy';
+is-deeply $c0.column(1).nums[^3], (0e0, 0.5e0, 1e0), 'DOUBLE zero copy';
+is-deeply $c0.column(2).strs[^3], ('row-0', 'row-1', 'row-2'), 'VARCHAR via offsets+data';
+is-deeply $c0.column(3).bools[^4], (True, False, True, False), 'BOOLEAN bit packed';
+
+my $maybe = $c0.column(4);
+nok $maybe.is-null(1), 'value 1 is not null';
+ok $maybe.is-null(3), 'index 3 (i % 3 == 0) is null';
+ok $maybe.null-count > 0, 'null count reported';
+
+is-deeply $c0.column(5).children[0].ints[^4], (0, 0, 1, 10), 'LIST values walkable';
+is-deeply $c0.column(6).children[0].ints[^3], (0, 1, 2), 'STRUCT field walkable';
+
+$c0.free;
+$c0.free;
+pass 'free is idempotent';
+
+my $u = $conn.query('SELECT \'' ~ JP ~ '\' || i::VARCHAR AS s FROM range(4) tbl(i)');
+my $uc = arrow-chunk($u, 0);
+is-deeply $uc.column(0).strs[^2], (JP ~ "0", JP ~ "1"), 'multi-byte UTF-8 decoded per value';
+$uc.free;
+
+done-testing;
+

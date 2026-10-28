@@ -15,6 +15,42 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.6.6 - 2026-10-28
+
+### Added
+
+* **`DB::DuckDB::Arrow` — Arrow C data interface view of a result.** `arrow-chunk($res, $i)`
+  converts one 2048-row chunk with `duckdb_data_chunk_to_arrow` and exposes it as a
+  `Chunk`: `.column($j)` returns a typed view with `.ints / .int32s / .nums / .bools /
+  .strs`, `.is-null($i)`, `.children` for recursively walking LIST / STRUCT, and an
+  idempotent `.free`; `with-arrow-chunks($res, &code)` releases every chunk for you.
+  No `LOAD arrow` and no NanoArrow: the Arrow C data interface is just the ten-field
+  `ArrowArray` / `ArrowSchema` structs, so they are declared directly as `repr('CStruct')`.
+  The regular read path is untouched — Arrow is for nested types and for handing
+  buffers to other components.
+* **`resources/duckdb-arrow-shim.c` + `DB::DuckDB::ArrowShim`.** Releasing an Arrow array
+  from Raku means calling the `release` callback pointer, and each such indirect call
+  leaked on Windows (RSS 174 MB → 711 MB over 30 000 releases). The shim wraps the
+  callback in C so the indirect call happens on the C side; with it, 30 000
+  release cycles stay flat (~175–238 MB). It is compiled on demand next to the
+  VARCHAR shim, sharing the same compiler detection.
+
+### Fixed
+
+* **`duckdb_result_get_chunk` chunks were never destroyed.** The duckdb.h contract is
+  that the caller owns the returned chunk and must call `duckdb_destroy_data_chunk`,
+  but all three call sites treated it as a borrowed handle. Cost: ~235 KB per
+  2048-row chunk, i.e. ~23 MB per 200 000-row query, ~4.9 GB after 200 such queries.
+  Now `arrow-chunk` destroys the source chunk right after the conversion copies the
+  data into Arrow-owned buffers, the parallel decoder destroys its chunk list after
+  the workers are done, and `column-views` registers the chunks it keeps for lazy
+  decoding in `@!owned-chunks` and releases them in `free`. 200 rounds of a 200k-row
+  query now hold at ~270 MB (was 4.9 GB); the plain read path stays at 196 MB.
+* **The Arrow release shim was silently bypassed.** Its entry points were lexical
+  `sub`s, so `$mod.WHO<&dkd-arrow-release>` yielded `Any`, the surrounding `try`
+  swallowed the type error and every release fell back to the leaking Raku callback.
+  They are `our sub`s now. Set `DB_DUCKDB_ARROW_DEBUG=1` to see which path is taken.
+
 ## 0.6.5 - 2026-10-28
 
 ### Added

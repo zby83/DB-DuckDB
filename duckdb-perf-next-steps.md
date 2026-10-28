@@ -155,9 +155,51 @@ loop (; $r < $size; $r++) {
 `for $res.chunks -> $chunk { ... }`，基于 `duckdb_execute_prepared_streaming` + `duckdb_stream_fetch_chunk`（2.0 均已导出，实测可用）。
 收益：首块 7.4 ms、峰值内存恒定。
 
-**7. Arrow 直通（可选，生态价值）**
-2.0 导出 `duckdb_v2_arrow_exporter_create/get_schema/next_array`、`duckdb_result_arrow_array`、
-`duckdb_v2_arrow_result_to_arrow_c_stream`。可跳过自研解码，直接读 Arrow buffer，也能零拷贝喂给其它组件。
+**7. Arrow 直通** 🟡 可行性已验完，结论与立项预期不同（0.6.6 起有 `DB::DuckDB::Arrow` 只读视图）
+
+实现：`duckdb_result_get_arrow_options` + `duckdb_data_chunk_to_arrow` 在 2.0 的 `duckdb.dll` 中已导出且可用
+（返回的 `error_data` 为 NULL，即成功）。**不需要** `LOAD arrow` 扩展，也**不需要** NanoArrow：Arrow C data
+interface 只是 `ArrowArray`/`ArrowSchema` 两个固定 10 字段 C 结构，Raku 侧直接 `repr('CStruct')` 声明即可读，
+实测转换成本 1M 行 × 3 列仅 35 ms（≈0.035 µs/行）。
+
+实测（1M 行，`id BIGINT / v DOUBLE / s VARCHAR`，489 个 2048 行 chunk，含每 chunk 转换开销）：
+
+| 路径 | 耗时 | 备注 |
+| --- | --- | --- |
+| Arrow int64 遍历（含转换） | 655 ms | 与 DuckDB vector 直读 587 ms 基本持平，差值≈转换成本 |
+| Arrow VARCHAR（offsets + memcpy + `substr`） | 6.3 s | 比现有 join+split 的 1.7 s 慢 3.8× |
+| `column-view.to-list`（现有） | 1.6 s | 装箱是主要成本 |
+| `column(2)`（现有 VARCHAR） | 1.7 s | |
+
+结论：**Arrow 不是性能优化项**。逐值 CArray 索引在 Raku 侧本来就要 ~0.6 µs，数值列换成 Arrow 后与此持平；
+VARCHAR 反而更差（Arrow 没有分隔符，物化只能逐值 `substr`，而现有 join+split 是一次大字符串切分）。
+真正的价值是**能力扩展**：LIST/STRUCT/MAP 拿到的是可递归遍历的数组，而现有 `column()` 只能返回 DuckDB 的
+文本表示（`"[0, 0]"`、`"{'a': 0}"` 字符串）。
+
+已落地的最小可用面（`lib/DB/DuckDB/Arrow.rakumod`，`t/11-arrow.rakutest` 13 项全过）：
+`arrow-chunk($res, $i)` 返回 `Chunk`，`.column($j)` 取列，支持 `.ints/.nums/.int32s/.nums/.strs/.bools`、
+`.is-null($i)`、`.children`（嵌套递归）、`.free`（幂等）；`with-arrow-chunks($res, &code)` 自动释放。
+默认读取路径不变，Arrow 仅在需要嵌套类型或对外导出 buffer 时显式使用。
+
+**内存：一个真正吃内存的坑（0.6.6 已修）**
+
+`duckdb_result_get_chunk` 返回的 chunk 是**调用方拥有**的（`duckdb.h` 明写 "The result must be destroyed with
+`duckdb_destroy_data_chunk`"），原实现把它当借用句柄，结果每取一块就漏一块：2048 行 × 3 列实测
+**~235 KB/块**，200k 行（98 块）= **23 MB/查询**，200 轮堆到 4.9 GB。
+
+修复（三处）：
+1. `Arrow.arrow-chunk`：`duckdb_data_chunk_to_arrow` 是**拷贝**语义（把 chunk 销毁后再读 Arrow 数据仍然正确，
+   由 `t/11` 的 zero-copy 用例覆盖），所以转换后立刻 `duckdb_destroy_data_chunk`；
+2. `Result!decode-parallel`：worker 全部 await 完、数据已拷进 `@parts` 后统一销毁 `@chunks`；
+3. `Result.column-views`：惰性解码要把 chunk 留到首次取值，改为登记进 `@!owned-chunks`，在 `free` 里统一销毁。
+
+复测（200k 行 × 3 列，200 轮）：Arrow 路径 4.9 GB → **223 MB 起步、600 轮仍 ~270 MB**；`column-views` 路径
+300 轮 206 → 561 MB 后进入锯齿平台（GC 高水位，非线性泄漏）；`noarrow` 路径 196 MB 恒定。
+
+另一处静默失效也一并修掉：`ArrowShim::Native` 里的入口原来是词法 `sub`，`$mod.WHO<&dkd-arrow-release>` 取到
+`Any`，`try` 吞掉类型错误后**静默回退**到 Raku 回调释放（正是会泄漏 + 每条 note 的那条路）。改为 `our sub` 后
+shim 才真正接管释放——判断 shim 是否生效请开 `DB_DUCKDB_ARROW_DEBUG=1` 看 `ARROW DEBUG: shim release`。
+
 
 ### P2 可选
 

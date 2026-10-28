@@ -305,6 +305,11 @@ class DB::DuckDB::Result does DB::Result
     # expire it: the chunk pointers die with the result's buffers.
     has $!live-chunk;
 
+    # Chunks fetched by column-views() that stay alive for lazy decoding.
+    # duckdb_result_get_chunk hands ownership to the caller, so they have to
+    # be destroyed by hand -- leaking them costs ~235 KB per 2048-row chunk.
+    has @!owned-chunks;
+
     # Optional per-chunk column cache.  Only the column oriented readers
     # (arrays-fast/column/columns) fill it; row() and arrays() keep the
     # original per-cell path so their memory profile is unchanged.
@@ -839,7 +844,10 @@ class DB::DuckDB::Result does DB::Result
             my $chunk = duckdb-result-get-chunk($!raw, $ci);
             last unless $chunk.defined && $chunk.Bool;
             my uint64 $size = duckdb-data-chunk-get-size($chunk);
-            next if $size == 0;
+            if $size == 0 {
+                duckdb-destroy-data-chunk($chunk);
+                next;
+            }
             @chunks.push: ($chunk, $size);
         }
         return False unless @chunks.elems;
@@ -926,6 +934,14 @@ class DB::DuckDB::Result does DB::Result
         }
         await @promises;
 
+        # Every worker copied what it needed out of the chunks, so hand the
+        # caller-owned handles back now instead of at result free: a 200k-row
+        # result is ~98 chunks and leaks ~23 MB per query otherwise.
+        for @chunks -> $pair {
+            duckdb-destroy-data-chunk($pair[0]);
+        }
+        @chunks = ();
+
         # Stitch the spans back together in chunk order.  A column decoded in
         # one piece is handed over without any copy at all; a split column
         # keeps the first span as its array and appends the rest onto it.
@@ -992,7 +1008,12 @@ class DB::DuckDB::Result does DB::Result
             last unless $chunk.defined && $chunk.Bool;
 
             my uint64 $size = duckdb-data-chunk-get-size($chunk);
-            next if $size == 0;
+            if $size == 0 {
+                duckdb-destroy-data-chunk($chunk);
+                next;
+            }
+
+            my Bool $held = False;
 
             for ^$ncols -> int $col {
                 my $vec = duckdb-data-chunk-get-vector($chunk, $col);
@@ -1039,8 +1060,11 @@ class DB::DuckDB::Result does DB::Result
                         valid => Pointer,
                         chunk => $chunk,
                     );
+                    $held = True;
                 }
             }
+
+            @!owned-chunks.push: $chunk if $held;
 
             $base += $size;
         }
@@ -1173,6 +1197,11 @@ class DB::DuckDB::Result does DB::Result
         duckdb-destroy-data-chunk($!chunk)
             if $!chunk.defined && $!chunk.Bool;
         $!chunk = DuckDB-Data-Chunk;
+
+        for @!owned-chunks -> $c {
+            duckdb-destroy-data-chunk($c) if $c.defined && $c.Bool;
+        }
+        @!owned-chunks = ();
 
         duckdb-destroy-result($!raw);
 
