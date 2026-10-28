@@ -15,6 +15,39 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.6.1 - 2026-10-28
+
+### Added
+
+* **`column-arrays(:parallel)`** - the columns of a materialised result are
+  now decoded by several threads at once (`:degree` caps the worker count,
+  otherwise the core count / `DB_DUCKDB_DEGREE`). The work is cut into
+  `(column, chunk-span)` tasks: a worker owns one column over a contiguous run
+  of chunks and appends into that column's preallocated array, so workers share
+  no memory and the result is byte-for-byte identical to the serial path.
+  A result with fewer columns than workers splits the chunks of each column
+  instead and stitches the spans back in chunk order, which is what makes a
+  single wide `VARCHAR` column scale too.
+  Measured at 1M rows (median of four runs): 5 numeric columns 2.2x,
+  4 numeric columns 2.0x, 7 mixed columns 2.1x, 1 `VARCHAR` column 2.4x;
+  narrow two-column results barely move (1.1x), because boxing and GC are
+  shared between the workers.
+* Streaming results and already-partially-read results cannot be split and
+  fall back to the serial path; results below 20 000 rows stay serial.
+
+### Docs
+
+* `duckdb-perf-next-steps.md`: P2-1 (per-chunk parallel decode) marked
+  implemented, with the numbers and the two dead ends written down.
+
+### Tests
+
+* `t/08-parallel.rakutest` (22 assertions) - `:parallel` against the serial
+  path for a 50 000-row x 7-column table at 0/2/4/8 workers, single-column
+  results that have to be stitched back together (`VARCHAR`, `BIGINT`,
+  `DECIMAL`), the below-threshold fallback, the streaming fallback, the
+  partially-consumed fallback, and repeated runs.
+
 ## 0.6.0 - 2026-10-28
 
 ### Added

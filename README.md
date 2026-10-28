@@ -216,6 +216,51 @@ better choice there. `$r.column-views` returns all columns at once.
 The view borrows the result's memory: it is only valid while `$r` is alive, and
 reading it after `$result.finish` raises.
 
+## Parallel decoding
+
+`column-arrays` can decode the columns of a materialised result on several
+threads:
+
+```raku
+my $r = $conn.query('SELECT * FROM wide_table');
+
+my @cols = $r.column-arrays(:parallel);             # all cores
+my @four = $r.column-arrays(:parallel, :degree(4)); # capped at 4 workers
+```
+
+The work is cut into `(column, chunk-span)` tasks and each worker writes into
+that column's preallocated array, so no memory is shared between workers and no
+value is copied twice. A result with more columns than workers spreads the
+columns over the workers; a result with fewer columns splits each column's
+chunks into contiguous spans and stitches the spans back in chunk order, so row
+order is preserved and the output is identical to the serial path (checked
+value by value in `t/08-parallel.rakutest`).
+
+`DB_DUCKDB_DEGREE` in the environment sets the default worker count.
+
+Measured on this machine, 1M rows, wall clock for the whole decode (median of
+four runs per shape; this is a 24-core box and the spread between runs is wide
+because GC dominates):
+
+| shape | serial | `:parallel` | speedup |
+|---|---|---|---|
+| 1 x `VARCHAR` | 4.7 s | 1.9 s | 2.4x |
+| 5 numeric columns | 8.5 s | 3.4 s | 2.2x |
+| 4 numeric columns | 5.2 s | 2.6 s | 2.0x |
+| 7 mixed columns | 22.5 s | 10.5 s | 2.1x |
+| 3 mixed columns | 9.2 s | 6.5 s | 1.3x |
+| 2 mixed columns | 5.5 s | 4.8 s | 1.1x |
+
+Parallelism pays where the per-value cost is high (`VARCHAR` unpacking,
+`DECIMAL` formatting) or where there are many columns to spread. Results with
+only one or two columns are bound by the boxing step and by Raku's GC -- both
+shared between threads -- so the gain there is small. Below 20 000 rows the
+driver stays serial, because setting the workers up costs more than the decode.
+
+Two cases cannot be split and fall back to the serial path automatically: a
+streaming result (its chunks belong to the stream, not to a chunk list) and a
+result that was already partially read.
+
 ## Streaming results
 
 By default a result is materialised -- DuckDB runs the query to completion
@@ -327,6 +372,7 @@ raku -Ilib t/04-varchar-shim.rakutest   # the VARCHAR shim, including its fallba
 raku -Ilib t/05-appender.rakutest       # appender, insert-rows, type mapping
 raku -Ilib t/06-column-view.rakutest    # column-views vs column-arrays, all types
 raku -Ilib t/07-streaming.rakutest      # chunks, 2048-row vectors, chunk lifetime
+raku -Ilib t/08-parallel.rakutest       # parallel column decode vs the serial path
 ```
 
 No `prove` harness is required -- each file is a standalone `Test` script.

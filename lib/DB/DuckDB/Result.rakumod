@@ -1,4 +1,4 @@
-use DB::Result;
+﻿use DB::Result;
 use DB::DuckDB::Native;
 use DB::DuckDB::Decoder;
 use DB::DuckDB::ColumnView;
@@ -192,6 +192,50 @@ my sub push-decimals-huge(@dst, Pointer $data, Pointer $validity, uint64 $size,
             $bit = $bit +< 1 if $r + 1 < $stop;
         }
     }
+}
+
+#========================================================================
+# Column-parallel decoding
+#
+# A materialised result exposes every chunk by index, and reading a vector
+# is a pure read, so columns can be decoded by different threads at the
+# same time.  Columns -- not chunks -- are the unit of work: one column is
+# always built by exactly one thread, in chunk order, so the resulting
+# Array needs no merge step at all.  Merging is what makes chunk-split
+# parallel decoding pointless here: appending a value in pure Raku costs
+# about a third of what decoding one costs, so a merge would eat most of
+# the win.
+#
+# The tradeoff is that the speedup is bounded by the column count: a single
+# column result stays serial, and the caller can pass :degree to cap the
+# number of workers.
+#========================================================================
+
+# Rows below which the thread setup costs more than the decode it saves.
+my constant PARALLEL-MIN-ROWS = 20_000;
+
+my sub cpu-count(--> Int)
+{
+    with %*ENV<DB_DUCKDB_DEGREE> { return .Int if .Int > 0 }
+    with %*ENV<NUMBER_OF_PROCESSORS> { return .Int if .Int > 0 }
+    my $k = (try { $*KERNEL.cpu-core }) // 0;
+    return $k.Int if $k > 0;
+    4;
+}
+
+# Rough relative cost of decoding one value of a column, used to spread the
+# columns over the workers.  Strings dominate a result far more than the
+# numeric types do, and the non-vectorisable types are slower still because
+# they go through a per-value callback.
+my sub column-weight(Int $tid --> Int)
+{
+    return 4 if $tid == DUCKDB_TYPE_VARCHAR;
+    return 3 if $tid == DUCKDB_TYPE_LIST || $tid == DUCKDB_TYPE_STRUCT
+             || $tid == DUCKDB_TYPE_MAP  || $tid == DUCKDB_TYPE_ARRAY
+             || $tid == DUCKDB_TYPE_UNION;
+    return 2 if $tid == DUCKDB_TYPE_DECIMAL || $tid == DUCKDB_TYPE_HUGEINT
+             || $tid == DUCKDB_TYPE_UHUGEINT;
+    1;
 }
 
 class DB::DuckDB::Result does DB::Result
@@ -422,9 +466,20 @@ class DB::DuckDB::Result does DB::Result
     #| per-value decoder when the fast path does not apply.
     method !append-column(@dst, Int $col, uint64 $size --> Nil)
     {
+        self!append-column-of($!chunk, @dst, $col, $size, @!decoders[$col]);
+    }
+
+    #| The body of append-column, parameterised by the chunk handle so a
+    #| worker thread can decode a chunk it owns instead of touching the
+    #| shared $!chunk/$!decoders state.  Pass a decoder only when the chunk
+    #| is the one the cached decoders were built for; otherwise one is built
+    #| on demand for this vector (only slow-path types need it).
+    method !append-column-of($chunk, @dst, Int $col, uint64 $size,
+                             Mu $decoder = Mu --> Nil)
+    {
         return if $size == 0;
 
-        my $vec = duckdb-data-chunk-get-vector($!chunk, $col);
+        my $vec = duckdb-data-chunk-get-vector($chunk, $col);
         # duckdb_vector_get_column_type hands back a copy we own; DECIMAL needs
         # it for its scale, so it lives until the column is done.
         my $lt  = duckdb-vector-get-column-type($vec);
@@ -453,7 +508,7 @@ class DB::DuckDB::Result does DB::Result
         }
 
         unless $done {
-            my &decoder = @!decoders[$col];
+            my &decoder = $decoder.defined ?? $decoder !! build-decoder($vec, $lt);
             my uint64 $r = 0;
             loop (; $r < $size; $r++) { @dst.push: decoder($r) }
         }
@@ -671,12 +726,165 @@ class DB::DuckDB::Result does DB::Result
     #| All remaining values, column by column: a List with one Array per
     #| column.  This is the fastest way to consume a whole wide result.
     #| (Named column-arrays because $.columns is the column count accessor.)
-    method column-arrays(--> List)
+    #|
+    #| With :parallel the columns are decoded by several threads at once.
+    #| The work is cut into (column, chunk-span) tasks: a worker takes one
+    #| column over a contiguous run of chunks and writes straight into that
+    #| column's preallocated array, so nothing is shared between workers.
+    #| When a result has fewer columns than workers the chunks of a single
+    #| column are split across workers instead, and the per-span arrays are
+    #| stitched back in chunk order -- values stay in row order and the
+    #| result is identical to the serial one.
+    #|
+    #| :degree caps the worker count (defaults to DB_DUCKDB_DEGREE, else the
+    #| core count).  Only a materialised, untouched result can be split:
+    #| streaming results and results that were already read fall back to the
+    #| serial path, as does anything below 20_000 rows.
+    method column-arrays(Bool :$parallel = False, Int :$degree = 0 --> List)
     {
         my @cols;
         for ^$!columns { @cols.push: [] }
-        self!drain-into(@cols) if $!columns > 0;
+        return @cols.List if $!columns == 0;
+
+        return @cols.List
+            if $parallel && self!parallel-column-arrays(@cols, $degree);
+
+        self!drain-into(@cols);
         @cols.List;
+    }
+
+    #| Fill @cols with one independently decoded Array per column.
+    #| Returns False -- having touched nothing -- when the result cannot be
+    #| split (streaming, partially consumed, or tiny).
+    method !parallel-column-arrays(@cols, Int $degree --> Bool)
+    {
+        return False if $!streaming;
+        # Same contract as column-views: chunk indices and the fetch cursor
+        # share one iterator, so this may only run on an untouched result.
+        return False if $!cursor > 0 || $!chunk-pos > 0;
+
+        my int $ncols = $!columns;
+        my uint64 $total = duckdb-row-count($!raw);
+        # Thread setup costs more than the decode below this size.
+        return False if $total < PARALLEL-MIN-ROWS;
+        return False if $ncols < 1;
+
+        my int $nt = $degree > 0 ?? $degree !! cpu-count();
+        $nt = $ncols if $nt > $ncols && $ncols > 1;
+        return False if $nt < 2;
+
+        my @chunks;
+        my uint64 $nchunks = duckdb-result-chunk-count($!raw);
+        for ^$nchunks -> uint64 $ci {
+            my $chunk = duckdb-result-get-chunk($!raw, $ci);
+            last unless $chunk.defined && $chunk.Bool;
+            my uint64 $size = duckdb-data-chunk-get-size($chunk);
+            next if $size == 0;
+            @chunks.push: ($chunk, $size);
+        }
+        return False unless @chunks.elems;
+
+        my int $nch = @chunks.elems;
+
+        # Work unit = one column over a contiguous span of chunks.  Splitting
+        # a column between threads is only worth its stitch-up copy when the
+        # columns alone cannot keep the workers fed.
+        my int $split = 1;
+        if $ncols == 1 || $nt >= 2 * $ncols {
+            $split = ($nt + $ncols - 1) div $ncols;
+            $split = $nch if $split > $nch;
+        }
+
+        # Flat task tables (column, first chunk, end chunk, weight).  Nested
+        # Lists come back itemised from an Array slot, so the four fields are
+        # kept in four typed arrays instead.
+        my int @t-col;
+        my int @t-from;
+        my int @t-to;
+        my int @t-w;
+        for ^$ncols -> int $col {
+            my int $w = column-weight(@!column-types[$col]);
+            my int $step = ($nch + $split - 1) div $split;
+            my int $i = 0;
+            while $i < $nch {
+                my int $to = $i + $step;
+                $to = $nch if $to > $nch;
+                @t-col.push: $col;
+                @t-from.push: $i;
+                @t-to.push: $to;
+                @t-w.push: $w;
+                $i += $step;
+            }
+        }
+        my int $ntask = @t-col.elems;
+        return False if $ntask == 0;
+
+        # Cost of a task = type weight x rows.  Greedy longest-processing-time:
+        # heaviest task first, each one to whichever worker is cheapest so far.
+        my int @cost;
+        for ^$ntask -> int $ti {
+            @cost[$ti] = @t-w[$ti] * (@t-to[$ti] - @t-from[$ti]);
+        }
+        my @order = (^$ntask).sort({ @cost[$^a] <=> @cost[$^b] }).reverse;
+        my @load = 0 xx $nt;
+        my @plan;
+        for ^$nt -> int $t { @plan[$t] = [] }
+        for @order -> $ti {
+            my int $best = 0;
+            for ^$nt -> int $t { $best = $t if @load[$t] < @load[$best] }
+            @plan[$best].push: $ti;
+            @load[$best] += @cost[$ti];
+        }
+
+        # One slot per task, created here: worker threads only ever store
+        # into their own pre-existing slots, which is the one write pattern
+        # that is safe to share.  Hashes handed between threads do not
+        # survive the await, Arrays in preallocated slots do.
+        my @parts;
+        for ^$ntask -> int $ti { @parts[$ti] = [] }
+
+        my @promises;
+        for ^$nt -> int $t {
+            my @mine := @plan[$t];
+            next unless @mine.elems;
+            @promises.push: start {
+                for @mine.list -> $ti {
+                    my int $col  = @t-col[$ti];
+                    my int $from = @t-from[$ti];
+                    my int $to   = @t-to[$ti];
+                    my @part;
+                    my int $ci = $from;
+                    while $ci < $to {
+                        my $pair := @chunks[$ci];
+                        self!append-column-of($pair[0], @part, $col, $pair[1]);
+                        $ci++;
+                    }
+                    @parts[$ti] = @part;
+                }
+                True;
+            }
+        }
+        await @promises;
+
+        # Stitch the spans back together in chunk order.  A column decoded in
+        # one piece is handed over without any copy at all; a split column
+        # keeps the first span as its array and appends the rest onto it.
+        for ^$ncols -> int $col {
+            my @idxs;
+            for ^$ntask -> int $ti { @idxs.push: $ti if @t-col[$ti] == $col }
+            @cols[$col] = @parts[@idxs[0]];
+            my int $k = 1;
+            while $k < @idxs.elems {
+                @cols[$col].append: |@parts[@idxs[$k]];
+                $k++;
+            }
+        }
+        @parts = ();
+
+        $!cursor     = $!count;
+        $!chunk-pos  = 0;
+        $!chunk-done = True;
+        True;
     }
 
     #| One column as a zero-copy view over this result's chunk vectors.

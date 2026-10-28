@@ -1,0 +1,110 @@
+use Test;
+use lib 'lib';
+use DB::DuckDB;
+
+# Parallel whole-result decode: column-arrays(:parallel) must produce exactly
+# the arrays the serial path produces.  Covered here: wide results (one column
+# per worker), a single fat column (one column split across chunk spans, then
+# stitched back together), an explicit worker cap, results below the parallel
+# threshold, and results that cannot be split at all (streaming, partially
+# consumed).
+
+my $db   = DB::DuckDB.new;
+my $conn = $db.connect;
+
+my $rows = 50_000;                      # above PARALLEL-MIN-ROWS (20_000)
+$conn.execute('CREATE TABLE p (b BIGINT, i INTEGER, d DOUBLE, v VARCHAR, nul BIGINT, dec3 DECIMAL(18,3), flag BOOLEAN)');
+$conn.execute(qq:to/SQL/);
+    INSERT INTO p
+    SELECT i,
+           (i % 1000)::INTEGER,
+           i * 1.5,
+           'v' || (i % 97) || repeat('x', i % 11),
+           CASE WHEN i % 5 = 0 THEN NULL ELSE i * 3 END,
+           (i * 1234)::DECIMAL(18,3),
+           (i % 2 = 0)
+    FROM range(0, $rows) t(i)
+SQL
+
+my $sql = 'SELECT b, i, d, v, nul, dec3, flag FROM p ORDER BY b';
+
+sub serial-of($sql --> List) {
+    my $r = $conn.query($sql);
+    my @c = $r.column-arrays;
+    $r.finish;
+    @c;
+}
+
+my @ref = serial-of($sql);
+is @ref.elems, 7, 'serial reference has 7 columns';
+is @ref[0].elems, $rows, 'serial reference has every row';
+
+for (0, 2, 4, 8) -> $degree {
+    my $r = $conn.query($sql);
+    my @par = $degree == 0 ?? $r.column-arrays(:parallel)
+                            !! $r.column-arrays(:parallel, :degree($degree));
+    my $label = $degree == 0 ?? 'default' !! "$degree workers";
+    is @par.elems, @ref.elems, "wide result ($label): column count matches";
+    is-deeply @par, @ref, "wide result ($label): identical to serial";
+    is $r.count, $rows, "wide result ($label): result fully consumed";
+    $r.finish;
+}
+
+# A single column has to be split by chunk span to use more than one worker;
+# the stitched result must still be in row order.
+for 'v', 'b', 'dec3' -> $col {
+    my $one = "SELECT $col FROM p ORDER BY $col, b";
+    my @want = serial-of($one);
+    my $r = $conn.query($one);
+    my @got = $r.column-arrays(:parallel);
+    is-deeply @got, @want, "single column $col: stitched parallel result matches serial";
+    $r.finish;
+}
+
+# Below the threshold the flag is simply ignored; the serial answer is right.
+{
+    my $small = 'SELECT b, v FROM p WHERE b < 100 ORDER BY b';
+    my @want = serial-of($small);
+    my $r = $conn.query($small);
+    my @got = $r.column-arrays(:parallel);
+    is-deeply @got, @want, 'tiny result: parallel flag falls back to serial';
+    $r.finish;
+}
+
+# Streaming results have no chunk list to hand out; must not be touched.
+{
+    my $r = $conn.query('SELECT b, v FROM p ORDER BY b', :stream);
+    my @got = $r.column-arrays(:parallel);
+    is @got[0].elems, $rows, 'streaming result: parallel flag falls back to serial';
+    $r.finish;
+}
+
+# A partially consumed result cannot be split either: the remaining rows are
+# what the serial path would have returned.
+{
+    my $a = $conn.query('SELECT b FROM p ORDER BY b');
+    my $first = $a.row;
+    my @want = $a.column-arrays;
+
+    my $b = $conn.query('SELECT b FROM p ORDER BY b');
+    my $first-b = $b.row;
+    my @got = $b.column-arrays(:parallel);
+
+    is $first-b[0], $first[0], 'partial read: both paths hand out the same first row';
+    is-deeply @got, @want, 'partial read: parallel flag falls back to the remaining rows';
+    $a.finish;
+    $b.finish;
+}
+
+# Parallel decoding must not disturb a second pass over a fresh result.
+{
+    my $r1 = $conn.query('SELECT b, v FROM p ORDER BY b');
+    my @p1 = $r1.column-arrays(:parallel);
+    $r1.finish;
+    my $r2 = $conn.query('SELECT b, v FROM p ORDER BY b');
+    my @p2 = $r2.column-arrays(:parallel);
+    $r2.finish;
+    is-deeply @p2, @p1, 'repeated parallel runs agree';
+}
+
+done-testing;
