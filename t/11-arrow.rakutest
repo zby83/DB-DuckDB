@@ -23,7 +23,7 @@ SQL
 
 my $res = $conn.query('SELECT id, v, s, flag, maybe, lst, st FROM wide');
 
-plan 13;
+plan 15;
 
 my $c0 = arrow-chunk($res, 0);
 is $c0.columns, 7, 'chunk has one child per column';
@@ -49,6 +49,20 @@ my $u = $conn.query('SELECT \'' ~ JP ~ '\' || i::VARCHAR AS s FROM range(4) tbl(
 my $uc = arrow-chunk($u, 0);
 is-deeply $uc.column(0).strs[^2], (JP ~ "0", JP ~ "1"), 'multi-byte UTF-8 decoded per value';
 $uc.free;
+
+# The exports have to be reachable by their full name as well: a lexical `sub`
+# is visible through `use` but not through `::`, which is how the release shim
+# entry points got silently bypassed in 0.6.6.  Regression for 0.6.8.
+{
+    my $q = $conn.query('SELECT i FROM range(3) tbl(i)');
+    my $seen = 0;
+    DB::DuckDB::Arrow::with-arrow-chunks($q, -> $c, $i { $seen++ });
+    is $seen, 1, 'with-arrow-chunks callable by full name';
+
+    my $c = DB::DuckDB::Arrow::arrow-chunk($conn.query('SELECT i FROM range(3) tbl(i)'), 0);
+    is $c.length, 3, 'arrow-chunk callable by full name';
+    $c.free;
+}
 
 done-testing;
 

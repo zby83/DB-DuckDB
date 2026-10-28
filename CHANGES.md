@@ -15,6 +15,23 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.6.8 - 2026-10-28
+
+### Fixed
+
+* **`DB::DuckDB::Arrow` was missing from `META6.json`.** Neither `Arrow` nor the two
+  `ArrowShim` modules were listed in `provides`, and `duckdb-arrow-shim.c` was not in
+  `resources`, so installing 0.6.6/0.6.7 shipped a driver without the Arrow module -- and
+  even the source file the shim is built from was absent from the distribution. All three
+  modules and the C file are listed now.
+* **`arrow-chunk` / `with-arrow-chunks` were lexical subs.** They were exported and worked
+  when imported, but `DB::DuckDB::Arrow::with-arrow-chunks(...)` resolved to nothing -- the
+  same shape as the release-shim bypass fixed in 0.6.6. Now `our sub`s.
+
+### Tests
+
+* `t/11-arrow.rakutest` +2: both exports called by their full name.
+
 ## 0.6.7 - 2026-10-28
 
 ### Changed

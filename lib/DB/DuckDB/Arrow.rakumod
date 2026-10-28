@@ -213,7 +213,7 @@ class Chunk is export {
 
 #| Convert chunk `$idx` of `$result` into an arrow struct array.  The caller
 #| owns the result and must call `.free` on the returned object.
-sub arrow-chunk(DB::DuckDB::Result $result, uint64 $idx --> Chunk) is export
+our sub arrow-chunk(DB::DuckDB::Result $result, uint64 $idx --> Chunk) is export
 {
     my $raw = $result.raw;
     my $chunk = duckdb-result-get-chunk($raw, $idx);
@@ -242,7 +242,7 @@ sub arrow-chunk(DB::DuckDB::Result $result, uint64 $idx --> Chunk) is export
 
 #| Every chunk of `$result` as an arrow struct array, handed to `&code` and
 #| released afterwards.
-sub with-arrow-chunks(DB::DuckDB::Result $result, &code --> Nil) is export
+our sub with-arrow-chunks(DB::DuckDB::Result $result, &code --> Nil) is export
 {
     my uint64 $n = duckdb-result-chunk-count($result.raw);
     for ^$n -> uint64 $ci {
