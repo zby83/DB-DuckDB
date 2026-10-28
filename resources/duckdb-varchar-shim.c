@@ -160,6 +160,39 @@ static int dkd_safe_copy(void *dst, const void *src, uint64_t len)
 #endif
 #endif
 
+/* Copy one payload, refreshing a cache of the mapped run we last proved
+ * readable.  A chunk of 2048 rows carries ~1365 out-of-line payloads, and
+ * probing each of them costs ~1 us in kernel time, while the runs they live
+ * in are hundreds of KiB wide -- one probe per run is enough.
+ *
+ * The probe is a real read of the first bytes of the run, not just
+ * VirtualQuery: VirtualQuery has blessed ranges that then faulted on first
+ * touch.  A failed probe still falls back to the per-value safe copy, which
+ * reports the problem instead of taking the process down. */
+static int dkd_window_copy(char *dst, const char *src, uint64_t len,
+                           uintptr_t *win_lo, uintptr_t *win_hi)
+{
+    uintptr_t p = (uintptr_t)src;
+    uint64_t extent;
+
+    if (len && p >= *win_lo && p + len <= *win_hi && p + len >= p) {
+        memcpy(dst, src, len);
+        return 1;
+    }
+
+    extent = dkd_readable_bytes(src, (uint64_t)1 << 40);
+    if (extent >= 16 && extent >= len) {
+        char probe[16];
+        if (dkd_safe_copy(probe, src, sizeof probe)) {
+            memcpy(dst, src, len);
+            *win_lo = p;
+            *win_hi = p + extent;
+            return 1;
+        }
+    }
+    return dkd_safe_copy(dst, src, len);
+}
+
 typedef union {
     struct {
         uint32_t length;
@@ -232,6 +265,14 @@ DKD_EXPORT uint64_t dkd_varchar_unpack(const void *data,
     }
     s = stage;
 
+    /* Readable-window cache for the payload copy below.  DuckDB's string heap
+     * grows in blocks, so the long values of a chunk sit in a handful of
+     * mapped runs separated by gaps -- a single min..max span is almost never
+     * readable (measured: 393 KiB readable out of a 128 MiB span).  Caching
+     * the run we last proved readable turns one syscall per value into a
+     * couple per chunk. */
+    uintptr_t win_lo = 0, win_hi = 0;
+
     for (i = 0; i < n; i++) {
         int is_null = validity ? !((validity[i >> 6] >> (i & 63)) & 1) : 0;
         uint32_t len;
@@ -261,10 +302,12 @@ DKD_EXPORT uint64_t dkd_varchar_unpack(const void *data,
             }
             else {
                 const char *src = (const char *)(uintptr_t)s[i].pointer.ptr;
-                if (len && src && !dkd_safe_copy(out + total, src, len)) {
-                    if (dbg) { fprintf(dbg, "c: bad payload ptr at %llu\n", (unsigned long long)i); fclose(dbg); }
-                    free(stage);
-                    return DKD_NOT_FLAT;
+                if (len && src) {
+                    if (!dkd_window_copy(out + total, src, len, &win_lo, &win_hi)) {
+                        if (dbg) { fprintf(dbg, "c: bad payload ptr at %llu\n", (unsigned long long)i); fclose(dbg); }
+                        free(stage);
+                        return DKD_NOT_FLAT;
+                    }
                 }
             }
         }
