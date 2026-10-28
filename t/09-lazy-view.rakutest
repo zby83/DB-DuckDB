@@ -1,0 +1,79 @@
+use Test;
+use lib 'lib';
+use DB::DuckDB;
+
+# Lazy column views: non-numeric columns keep their chunk handles and decode
+# one segment at a time, on first access.  What must hold:
+#   * every accessor still answers exactly what column()/column-arrays() do;
+#   * a partially read column still answers correctly for rows that were
+#     never touched (the un-decoded segments are decoded on demand);
+#   * NULLs, multi-chunk ranges and slices survive the deferred decode.
+#
+# Bulk comparisons use .Array on both sides: Raku's eqv is type sensitive, so a
+# List never eqv-matches an Array even with identical contents.
+
+my $db   = DB::DuckDB.new;
+my $conn = $db.connect;
+
+$conn.execute(q:to/SQL/);
+CREATE TABLE lazy AS
+SELECT ('row-' || i::VARCHAR)                    AS s1,
+       CASE WHEN i % 97 = 0 THEN NULL
+            ELSE ('alt-' || i::VARCHAR) END      AS s2,
+       DATE '2021-05-01' + i::INTEGER            AS d,
+       i::BIGINT                                 AS k
+FROM range(0, 20000) r(i)
+SQL
+
+my $n = 20000;
+
+# reference values from the eager path
+my @ref = $conn.query('SELECT s1, s2, d, k FROM lazy').column-arrays.List;
+
+# --- shape ---------------------------------------------------------------
+my @v = $conn.query('SELECT s1, s2, d, k FROM lazy').column-views;
+is @v[0].raw, False, 'VARCHAR column is not raw (lazy/decoded path)';
+is @v[3].raw, True,  'BIGINT column is still raw';
+is @v[0].elems, $n, 'lazy column knows its row count';
+is @v[0].type, 'VARCHAR', 'lazy column keeps its type name';
+
+# --- random access before any to-list ------------------------------------
+is @v[0].at(0), @ref[0][0], 'at(0) before any bulk read';
+is @v[0].at($n - 1), @ref[0][$n - 1], 'at(last) reaches the final segment';
+is @v[0].at(2048), @ref[0][2048], 'at(2048) crosses into the second chunk';
+is @v[0].at(2047), @ref[0][2047], 'at(2047) is the last row of chunk 0';
+
+# --- NULLs ---------------------------------------------------------------
+is @v[1].is-null(97), True, 'NULL detected in a lazy column';
+is @v[1].is-null(98), False, 'non-NULL detected in a lazy column';
+is @v[1].at(97).defined, False, 'NULL row reads as an undefined value';
+is @v[1].count, (^$n).grep({ $_ % 97 != 0 }).elems,
+   'count of a lazy column skips NULLs';
+
+# --- bulk reads ----------------------------------------------------------
+is-deeply @v[0].to-list.Array, @ref[0], 'to-list of a partially read column matches';
+is-deeply @v[1].to-list.Array, @ref[1], 'to-list keeps NULLs as undefined values';
+is @v[1].to-list.Array.grep({ !.defined }).elems,
+   (^$n).grep({ $_ % 97 == 0 }).elems, 'NULL positions survive to-list';
+
+# a date column is lazy too (not a raw type) and must still round trip
+is-deeply @v[2].to-list.Array, @ref[2], 'DATE column round trips through lazy decode';
+
+# --- slice ---------------------------------------------------------------
+is-deeply @v[0].slice(10, 5).to-list.Array, @ref[0][10 .. 14].Array, 'slice of a lazy column';
+is-deeply @v[1].slice(90, 12).to-list.Array, @ref[1][90 .. 101].Array, 'slice across a NULL';
+
+# --- single column view --------------------------------------------------
+my $one = $conn.query('SELECT s1, k FROM lazy').column-view(0);
+is $one.at(123), @ref[0][123], 'column-view(0) is lazy and correct';
+is-deeply $one.to-list.Array, @ref[0], 'column-view(0) to-list matches';
+
+# --- aggregates still refuse non-raw columns -----------------------------
+nok $conn.query('SELECT s2 FROM lazy').column-view(0).sum.defined,
+   'sum of a non-numeric (lazy) column is undefined';
+
+# --- the eager fallback keeps working ------------------------------------
+is-deeply $conn.query('SELECT s1, k FROM lazy').column-arrays[0].Array, @ref[0],
+   'column-arrays path unchanged';
+
+done-testing;

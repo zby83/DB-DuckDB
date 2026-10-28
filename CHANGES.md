@@ -15,6 +15,40 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.6.4 - 2026-10-28
+
+### Changed
+
+* **`column-views` is lazy for non-raw columns.** `VARCHAR`, `BLOB`, temporal
+  and nested columns used to be fully decoded while the views were built, so a
+  wide result paid the whole string-assembly cost even when the caller read a
+  single column.  Such a column now keeps one owned chunk handle per segment
+  and decodes a segment the first time a row in it is touched, caching the
+  result; `to-list` reuses the same segment decode.  On 1M rows x (2 VARCHAR +
+  1 BIGINT), building the views drops from ~5.0 s to **0.10 s**, and reading a
+  single value from 5.0 s to 0.09 s.  Reading every column still costs the same
+  as before (~16% more than one-shot eager decode for VARCHAR, because each of
+  the 489 segments is dispatched separately).  `DB_DUCKDB_NO_COLUMN_VIEW=1`
+  still falls back to `column-arrays`.
+
+### Fixed
+
+* **Point access was 25x slower than it needed to be.** `ColumnView::!seg`
+  copied the whole segment table (`my @b = @!bases`) on every value read, which
+  runs once per `at` / `int64` / `num64` / `is-null` call.  1M `int64()` calls
+  took 107 s (107 us per value); after reading the attributes in place it takes
+  3.7 s, and 1000 `at()` calls drop from 202 ms to 19 ms.
+* **`to-list` on raw columns ignored the element type.** The `CArray` sat in an
+  untyped variable, so every index re-dispatched.  `to-list` now hands each
+  NULL-free segment to one of ten typed loops, taking 1M BIGINTs from 1.71 s to
+  0.97 s (on par with `column-arrays` at 1.01 s).
+
+### Added
+
+* **`t/09-lazy-view.rakutest`** - 22 assertions over the lazy path: shape,
+  random access, NULLs, `to-list`, `slice`, single-column results, aggregates
+  refusing a lazy column, and the eager fallback.  All nine test files pass.
+
 ## 0.6.2 - 2026-10-28
 
 ### Added

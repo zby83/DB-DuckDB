@@ -29,9 +29,13 @@
 #| flat.  Materialised results satisfy this -- the collection flattens before
 #| it stores -- and the same assumption already underpins the typed bulk
 #| fillers in Result.  Types that are not handled here (VARCHAR, LIST, STRUCT,
-#| ENUM, dates, intervals ...) do not take that risk at all: they are decoded
-#| value by value into a plain Array and the view becomes a thin wrapper
-#| around it (`$.raw` is False), so `to-list` matches `column()` exactly.
+#| ENUM, dates, intervals ...) do not take that risk at all: they simply
+#| keep their chunk handles and decode one segment (one chunk) at a time,
+#| the first time a row in that segment is read.  `$.raw` is False, and
+#| `to-list` still matches `column()` exactly.  Decoding is lazy on purpose:
+#| a wide VARCHAR result used to pay the full string-assembly cost for every
+#| non-numeric column at `column-views` time, even when the caller read only
+#| one of them.
 #|
 #| Set DB_DUCKDB_NO_COLUMN_VIEW=1 to make `column-views` fall back to plain
 #| `column-arrays` for the whole result.
@@ -99,6 +103,41 @@ my constant INTEGRAL = set(
     DUCKDB_TYPE_UINTEGER, DUCKDB_TYPE_UBIGINT,
 );
 
+# Typed bulk loops used by `to-list`.  The parameter type is what makes them
+# fast: a CArray held in an untyped variable has to re-dispatch on every
+# index, while a typed parameter is read as a plain array element.  One sub
+# per element type keeps the loop body monomorphic.
+my sub fill-i64(@out, CArray[int64] $c, uint64 $n --> Nil) {
+    my uint64 $k = 0; while $k < $n { @out.push: $c[$k].Int; $k++ }
+}
+my sub fill-u64(@out, CArray[uint64] $c, uint64 $n --> Nil) {
+    my uint64 $k = 0; while $k < $n { @out.push: $c[$k].Int; $k++ }
+}
+my sub fill-i32(@out, CArray[int32] $c, uint64 $n --> Nil) {
+    my uint64 $k = 0; while $k < $n { @out.push: $c[$k].Int; $k++ }
+}
+my sub fill-u32(@out, CArray[uint32] $c, uint64 $n --> Nil) {
+    my uint64 $k = 0; while $k < $n { @out.push: $c[$k].Int; $k++ }
+}
+my sub fill-i16(@out, CArray[int16] $c, uint64 $n --> Nil) {
+    my uint64 $k = 0; while $k < $n { @out.push: $c[$k].Int; $k++ }
+}
+my sub fill-u16(@out, CArray[uint16] $c, uint64 $n --> Nil) {
+    my uint64 $k = 0; while $k < $n { @out.push: $c[$k].Int; $k++ }
+}
+my sub fill-i8(@out, CArray[int8] $c, uint64 $n --> Nil) {
+    my uint64 $k = 0; while $k < $n { @out.push: $c[$k].Int; $k++ }
+}
+my sub fill-u8(@out, CArray[uint8] $c, uint64 $n --> Nil) {
+    my uint64 $k = 0; while $k < $n { @out.push: $c[$k].Int; $k++ }
+}
+my sub fill-n64(@out, CArray[num64] $c, uint64 $n --> Nil) {
+    my uint64 $k = 0; while $k < $n { @out.push: $c[$k].Num; $k++ }
+}
+my sub fill-n32(@out, CArray[num32] $c, uint64 $n --> Nil) {
+    my uint64 $k = 0; while $k < $n { @out.push: $c[$k].Num; $k++ }
+}
+
 #| True when a type can be handed out as raw bytes by `column-views`.
 sub raw-type(Int $tid --> Bool) is export { %WIDTH{$tid}:exists }
 
@@ -136,10 +175,18 @@ class DB::DuckDB::ColumnView
     has @!c;         # data as a typed CArray of the column's element type
     has @!boxed;
 
+    # Lazy (non-raw) columns: one owned chunk handle per segment, plus the
+    # decoded values once a segment has been touched.  Decoding on first
+    # access keeps `column-views` cheap on wide VARCHAR results -- the
+    # caller only pays for the columns it actually reads.
+    has Bool $!lazy = False;
+    has @!chunks;
+    has @!dec;
+
     submethod BUILD(Int :$!index!, Int :$!elems!, Int :$!tid!, Str :$type,
                     Int :$width!, Int :$scale = 0, :$!result,
                     Bool :$raw = True, :@bases, :@rows, :@data, :@valid,
-                    :@boxed)
+                    :@boxed, Bool :$lazy = False, :@chunks)
     {
         $!type  = $type // (%NAME{$!tid} // 'UNKNOWN');
         $!width = $width;
@@ -151,6 +198,12 @@ class DB::DuckDB::ColumnView
         @!data  = @data.List;
         @!valid = @valid.List;
         @!boxed = @boxed.List;
+
+        # A lazy column is implied by having chunk handles: `from-list` and
+        # the slice fallbacks pass decoded values and no chunks.
+        $!lazy   = $lazy && @chunks.elems > 0;
+        @!chunks = $!lazy ?? @chunks.List !! ();
+        @!dec    = @!chunks.map({ Mu }).List;
 
         my @masks;
         for @!valid.List -> $ptr {
@@ -216,8 +269,10 @@ class DB::DuckDB::ColumnView
     #| uneven chunking (a partially consumed result, an odd last chunk).
     method !seg(uint64 $i --> Int)
     {
-        my @b = @!bases;
-        my int $last = @b.elems - 1;
+        # No array copies here: this runs once per value on the point-access
+        # path (`at` / `int64` / `num64` / `is-null`), so `my @b = @!bases`
+        # would copy the whole segment table for every single row.
+        my int $last = @!bases.elems - 1;
         return 0 if $last <= 0;
 
         my uint64 $first = @!rows[0];
@@ -226,14 +281,16 @@ class DB::DuckDB::ColumnView
         }
         if $first > 0 {
             my int $guess = ($i div $first).Int;
-            return $guess if @b[$guess] <= $i && ($guess == $last || @b[$guess + 1] > $i);
+            return $guess
+                if @!bases[$guess] <= $i
+                && ($guess == $last || @!bases[$guess + 1] > $i);
         }
 
         my int $lo = 0;
         my int $hi = $last;
         while $lo < $hi {
             my int $mid = ($lo + $hi + 1) div 2;
-            if @b[$mid] <= $i { $lo = $mid } else { $hi = $mid - 1 }
+            if @!bases[$mid] <= $i { $lo = $mid } else { $hi = $mid - 1 }
         }
         $lo;
     }
@@ -253,6 +310,46 @@ class DB::DuckDB::ColumnView
             if $!expired;
     }
 
+    #| Decode the segment holding row $s, once, and return its values.
+    method !ensure-seg(int $s --> List)
+    {
+        my $seg = @!dec[$s];
+        return $seg if $seg.defined;
+
+        my @dst;
+        # The row count lives in a plain Int hash; assigning into a native
+        # variable coerces it without the uint64() sub's boxed-return trap.
+        my uint64 $size = @!rows[$s];
+        $!result.decode-column-into(@dst, @!chunks[$s], $!index, $size);
+        $seg = @dst.List;
+        @!dec[$s] = $seg;
+        $seg;
+    }
+
+    method !lazy-at(uint64 $i --> Mu)
+    {
+        my int $s = self!seg($i);
+        my $seg = self!ensure-seg($s);
+        my uint64 $off = $i - @!bases[$s];
+        $off < $seg.elems ?? $seg[$off] !! Any;
+    }
+
+    #| Row $i on the decoded side of the column: a lazy segment decode for
+    #| types `column-views` did not read as raw bytes, a plain array index
+    #| otherwise.
+    method !boxed-at(uint64 $i --> Mu)
+    {
+        $!lazy ?? self!lazy-at($i) !! @!boxed[$i];
+    }
+
+    #| Every value of a lazy column, segment by segment.
+    method !lazy-all(--> List)
+    {
+        my @out;
+        for ^@!chunks.elems -> int $s { @out.append: |self!ensure-seg($s) }
+        @out.List;
+    }
+
     #| True for a SQL NULL.  Out of range rows count as NULL.  A chunk with
     #| no validity bitmap has no NULLs at all, so it answers False without
     #| touching memory.
@@ -260,7 +357,7 @@ class DB::DuckDB::ColumnView
     {
         self!guard;
         return True if $i >= $!elems;
-        return !@!boxed[$i].defined unless $!raw;
+        return !self!boxed-at($i).defined unless $!raw;
 
         my int $s = self!seg($i);
         my $mask = @!mask[$s];
@@ -305,7 +402,10 @@ class DB::DuckDB::ColumnView
     #| Value of row $i as a float.  Integers, floats and DECIMALs all answer.
     method num64(uint64 $i --> Num)
     {
-        return @!boxed[$i].defined ?? @!boxed[$i].Num !! 0e0 unless $!raw;
+        unless $!raw {
+            my $v = self!boxed-at($i);
+            return $v.defined ?? $v.Num !! 0e0;
+        }
         self!check($i);
 
         if $!tid == DUCKDB_TYPE_DOUBLE || $!tid == DUCKDB_TYPE_FLOAT {
@@ -321,7 +421,7 @@ class DB::DuckDB::ColumnView
     method !boxed-int(uint64 $i --> Int)
     {
         self!check($i);
-        my $v = @!boxed[$i];
+        my $v = self!boxed-at($i);
         return 0 unless $v.defined;
         return $v.Int if $v ~~ Numeric|Str;
         die "row $i of {$!type} is not numeric";
@@ -333,7 +433,7 @@ class DB::DuckDB::ColumnView
     method at(uint64 $i --> Mu)
     {
         self!guard;
-        return @!boxed[$i] unless $!raw;
+        return self!boxed-at($i) unless $!raw;
         return Any if self.is-null($i);
 
         given $!tid {
@@ -363,12 +463,39 @@ class DB::DuckDB::ColumnView
 
     method !decimal-text(Int $v --> Str) { self!decimal-at($v, $!scale) }
 
+    #| Append a NULL-free segment, picking the loop by element type once per
+    #| segment rather than testing the type once per value.
+    method !fill-raw(@out, $ca, uint64 $n --> Nil)
+    {
+        given $!tid {
+            when DUCKDB_TYPE_BIGINT    { fill-i64(@out, $ca, $n) }
+            when DUCKDB_TYPE_UBIGINT   { fill-u64(@out, $ca, $n) }
+            when DUCKDB_TYPE_INTEGER   { fill-i32(@out, $ca, $n) }
+            when DUCKDB_TYPE_UINTEGER  { fill-u32(@out, $ca, $n) }
+            when DUCKDB_TYPE_SMALLINT  { fill-i16(@out, $ca, $n) }
+            when DUCKDB_TYPE_USMALLINT { fill-u16(@out, $ca, $n) }
+            when DUCKDB_TYPE_TINYINT   { fill-i8(@out,  $ca, $n) }
+            when DUCKDB_TYPE_UTINYINT  { fill-u8(@out,  $ca, $n) }
+            when DUCKDB_TYPE_DOUBLE    { fill-n64(@out, $ca, $n) }
+            when DUCKDB_TYPE_FLOAT     { fill-n32(@out, $ca, $n) }
+            default {
+                my uint64 $k = 0;
+                while $k < $n { @out.push: $ca[$k].Int; $k++ }
+            }
+        }
+    }
+
     #| The whole column as a List with `column()`'s value types.  This is the
     #| convenience path: it allocates, so it is the wrong tool for bulk work.
     method to-list(--> List)
     {
         self!guard;
-        return @!boxed.List unless $!raw;
+        unless $!raw {
+            # Lazy columns decode only the segments that exist, once, and
+            # reuse the cached result on every later call.
+            return self!lazy-all if $!lazy;
+            return @!boxed.List;
+        }
 
         my Str $mode = '';
         if self.is-float { $mode = 'num' }
@@ -396,14 +523,13 @@ class DB::DuckDB::ColumnView
             my uint64 $k = 0;
 
             if !$mask.defined || !$mask.Bool {
-                if $mode eq 'int' {
-                    while $k < $n { @out.push: $ca[$k].Int; $k++ }
-                }
-                elsif $mode eq 'num' {
-                    while $k < $n { @out.push: $ca[$k].Num; $k++ }
+                # NULL-free segments are the common case: hand them to a
+                # typed loop instead of walking through an untyped CArray.
+                if $mode eq 'dec' {
+                    while $k < $n { @out.push: self!decimal-at($ca[$k].Int, $scale); $k++ }
                 }
                 else {
-                    while $k < $n { @out.push: self!decimal-at($ca[$k].Int, $scale); $k++ }
+                    self!fill-raw(@out, $ca, $n);
                 }
                 next;
             }
@@ -513,7 +639,10 @@ class DB::DuckDB::ColumnView
     method count(--> Int)
     {
         self!guard;
-        return @!boxed.grep(*.defined).elems unless $!raw;
+        unless $!raw {
+            return self!lazy-all.grep(*.defined).elems if $!lazy;
+            return @!boxed.grep(*.defined).elems;
+        }
 
         my Int $count = 0;
         my @m = @!mask;
@@ -563,7 +692,7 @@ class DB::DuckDB::ColumnView
     {
         # A raw column has no decoded array to cut, so materialise exactly the
         # rows asked for; a decoded column can just cut its own array.
-        my @vals = $!raw
+        my @vals = ($!raw || $!lazy)
             ?? ($from ..^ $to).map({ self.at($_) }).List
             !! @!boxed[$from ..^ $to];
         DB::DuckDB::ColumnView.new(

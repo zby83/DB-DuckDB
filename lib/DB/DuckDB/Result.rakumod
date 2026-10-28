@@ -469,6 +469,14 @@ class DB::DuckDB::Result does DB::Result
         self!append-column-of($!chunk, @dst, $col, $size, @!decoders[$col]);
     }
 
+    #| Bridge for DB::DuckDB::ColumnView's lazy path: decode one chunk's
+    #| column into @dst.  Kept public because the view lives in another
+    #| module and cannot reach the private helper.
+    method decode-column-into(@dst, $chunk, Int $col, uint64 $size --> Nil)
+    {
+        self!append-column-of($chunk, @dst, $col, $size);
+    }
+
     #| The body of append-column, parameterised by the chunk handle so a
     #| worker thread can decode a chunk it owns instead of touching the
     #| shared $!chunk/$!decoders state.  Pass a decoder only when the chunk
@@ -896,8 +904,10 @@ class DB::DuckDB::Result does DB::Result
 
     #| Every column as a ColumnView.  Numeric columns are read straight out
     #| of the chunk vectors -- no per-value objects -- while every other
-    #| type is decoded once into an Array and wrapped.  Like column-arrays()
-    #| this consumes the whole result, so call it before any other reader.
+    #| type keeps its chunk handles and is decoded a segment at a time, on
+    #| first access, so asking for one VARCHAR column no longer pays for
+    #| every VARCHAR column in the row.  Like column-arrays() this consumes
+    #| the whole result, so call it before any other reader.
     method column-views(--> List)
     {
         die "result is not alive" unless $!alive;
@@ -921,8 +931,7 @@ class DB::DuckDB::Result does DB::Result
         my uint64 $nchunks = duckdb-result-chunk-count($!raw);
         my @segs;
         my @meta;
-        my @boxed;
-        for ^$ncols { @segs.push: []; @meta.push: Mu; @boxed.push: Mu }
+        for ^$ncols { @segs.push: []; @meta.push: Mu }
 
         my uint64 $base = 0;
 
@@ -966,15 +975,18 @@ class DB::DuckDB::Result does DB::Result
                     );
                 }
                 else {
-                    @boxed[$col] = [] unless @boxed[$col].defined;
-                    my @dst := @boxed[$col];
-                    # Decode through the same path column-arrays() uses, so a
-                    # VARCHAR column gets the string shim instead of one
-                    # duckdb_value_* call per row.
-                    $!chunk      = $chunk;
-                    $!chunk-size = $size;
-                    self!prepare-decoders;
-                    self!append-column(@dst, $col, $size);
+                    # Not decoded here: remember the chunk and let the view
+                    # decode this segment the first time somebody asks for a
+                    # value in it.  Eager decoding made every VARCHAR column
+                    # in the result pay the full string-assembly cost even
+                    # when the caller only wanted one of them.
+                    @segs[$col].push: %(
+                        base  => $base,
+                        rows  => $size,
+                        data  => Pointer,
+                        valid => Pointer,
+                        chunk => $chunk,
+                    );
                 }
             }
 
@@ -1009,7 +1021,12 @@ class DB::DuckDB::Result does DB::Result
                 rows   => @s.map({ $_<rows>  }).List,
                 data   => @s.map({ $_<data>  }).List,
                 valid  => @s.map({ $_<valid> }).List,
-                boxed  => (@boxed[$col].defined ?? @boxed[$col] !! ()),
+                # Non-raw columns keep their chunk handles and decode a
+                # segment the first time a row in it is read; raw columns
+                # never touch either of these.
+                chunks => @s.map({ $_<chunk> }).List,
+                lazy   => !%m<raw>,
+                boxed  => (),
             );
         }
 
