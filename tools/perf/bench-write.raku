@@ -14,6 +14,12 @@ use DB::DuckDB;
 #
 # Each process does one mode only: Raku/MoovVM GC noise from a previous case
 # would otherwise contaminate the next one (measured 2-3x swings).
+#
+# Note the `d` column is `$_ / 3`, i.e. a Rat, so every row also pays a
+# Rat -> num coercion.  That coercion is the floor this benchmark can reach:
+# with `($_ / 3).Num` the same 4-column insert runs about 2.5x faster.  Use
+# the Rat form for realistic worst-case numbers, the .Num form for the
+# binding's own cost.
 
 my $mode  = @*ARGS[0] // 'sql';
 my $rows  = (@*ARGS[1] // 100_000).Int;

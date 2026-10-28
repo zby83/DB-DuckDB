@@ -31,11 +31,17 @@ when the `DB` role contract is broken.
 
 ### Performance
 
-* `insert-rows`, 100k rows x 4 columns (best-of-four, same machine, one mode
-  per process because Raku GC noise swings single runs by 2-3x): **~9-12 us ->
-  ~3-4 us per row**, i.e. roughly 3x. Writing the rows with an explicit
-  `append-row` loop still costs ~10 us/row - use `append-rows` (or
-  `insert-rows`) for bulk loads.
+* `insert-rows`, 100k rows x 4 columns, `0.6.1` vs `0.6.2` measured back to
+  back on the same machine (median of five runs, one mode per process because
+  Raku GC noise swings a single run by 2-3x):
+  - `int` / `num` / `bool` / `text` values: **~11.6 us -> ~4.2 us per row
+    (~2.8x)**;
+  - values holding a `Rat` (e.g. `$_ / 3` without `.Num`): **~15.5 us ->
+    ~11.3 us per row (~1.4x)** - turning each `Rat` into a `num` now dominates
+    the per-row cost, so the specialised filler has less to win back.
+
+  Writing the rows with an explicit `append-row` loop still costs ~8.7 us/row
+  (`num` data) - use `append-rows` (or `insert-rows`) for bulk loads.
 
 ### Fixed
 
