@@ -2,6 +2,8 @@
 
 > 交接对象：接手维护者。本文所有数字为本机实测，出处见 `duckdb-perf-next-steps.md` 与 `CHANGES.md`。
 > 交接时点：2026-10-29，提交 `f66db4e`，工作区干净。
+> **0.7.2 补记**：§8.3 的 README 过时描述与 `stamp-file` / `abi-stamp` 死代码已清理
+> （提交 `f22811a`），Windows 13 测试与 WSL `zef install` 双平台复核通过。
 
 ---
 
@@ -203,7 +205,7 @@ DuckDB 的 Parquet 读写完全没接。预期做法：`COPY ... TO/FROM` 之外
 判定条件是 <0.4 µs/值，当前 0.95–1.33。要再往下只能减少逐值 `substr`（已确认瓶颈在 Raku `substr`，
 不在 C shim）。**没想清楚之前不要动。**
 
-### 8.3 README 与代码不同步（交接时点）
+### 8.3 README 与代码不同步（0.7.2 已解决）
 - `## Status` 仍写 *Not implemented (yet): … `Appender`* —— 实际 Appender 早已实现并有 `t/05-appender.rakutest`
 - `## Requirements` 写 *tested on Rakudo 2025.06, Windows 11* —— 实际双平台 2026.09 验证通过
 - 顺手可清：`VarcharShim.rakumod` 里 `stamp-file` / `abi-stamp` 已无调用方
