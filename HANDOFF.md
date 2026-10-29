@@ -1,0 +1,297 @@
+# HANDOFF — DB::DuckDB 0.7.1
+
+> 交接对象：接手维护者。本文所有数字为本机实测，出处见 `duckdb-perf-next-steps.md` 与 `CHANGES.md`。
+> 交接时点：2026-10-29，提交 `f66db4e`，工作区干净。
+
+---
+
+## 0. 三十秒版本
+
+一个 Raku 的 DuckDB 驱动（NativeCall 绑定 libduckdb 2.x，实现 `DB` role）。
+当前 0.7.1 的状态：**读取路径的性能改造已收尾**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
+都有 C 通道从原生载荷直接渲染，剩余项只有 Parquet 直读写。
+
+- 13 个测试文件，Windows 与 WSL Ubuntu 双平台全绿
+- 无 C 编译器时全线回落到纯 Raku，功能不变、只是慢
+- 遗留：Parquet 直读写（未做）；README 有两处过时描述（见 §8.3）
+
+---
+
+## 1. 环境
+
+### Windows（主开发环境）
+
+| 项目 | 值 |
+|---|---|
+| OS | Windows 11 |
+| Rakudo | Rakudo Star 2026.09，`C:\rakudo\bin\raku.exe` |
+| libduckdb | v2.0.0-dev1（`Alien::Libduckdb:ver<1.1.0>` 自编译产物） |
+| C 编译器 | gcc（MSVC 亦可用，但 `__int128` 档只在 GCC/Clang 下生效） |
+| 仓库 | `C:\Users\Admin\DB-DuckDB`，remote `git@gitee.com:skyter10086/DB-DuckDB.git`，分支 `master` |
+
+### WSL Ubuntu（第二验证环境，0.7.1 才打通）
+
+| 项目 | 值 |
+|---|---|
+| 发行版 | Ubuntu（WSL2），用户 `zby`，HOME `/home/zby` |
+| Rakudo | rakubrew 装的 2026.09，**不在默认 PATH**：`/home/zby/.rakubrew/versions/moar-2026.09/install/bin` |
+| zef | `/home/zby/.local/bin/zef` |
+| C 编译器 | `/usr/bin/cc`、`gcc` |
+| Windows 仓库挂载 | `/mnt/c/Users/Admin/DB-DuckDB` |
+
+**注意**：`~/.rakubrew/versions/moar-2026.09` 是源码构建目录，`bin/` 不存在；rakudo 可执行文件在
+`install/bin/` 下。用 `rakubrew init` 在当前环境里没生效，直接走绝对路径最省事。
+
+---
+
+## 2. 仓库结构
+
+```
+lib/DB/DuckDB.rakumod              驱动本体，does DB
+lib/DB/DuckDB/Native.rakumod       libduckdb 全部 C 符号绑定（含 duckdb_result 固定布局结构体）
+lib/DB/DuckDB/Bridge.rakumod       仅用于两个「按值传 duckdb_result」的访问器，改传指针绕过
+lib/DB/DuckDB/Connection.rakumod   连接、prepared 缓存、事务
+lib/DB/DuckDB/Statement.rakumod    占位符绑定（? 与 $name；DuckDB 不支持 :name）
+lib/DB/DuckDB/Result.rakumod       结果读取总调度：解码路径选择、shim 探测、纯 Raku 回落
+lib/DB/DuckDB/Decoder.rakumod      逐值通用解码器（所有回落路径的终点）
+lib/DB/DuckDB/Chunk.rakumod        chunk 包装、生命周期
+lib/DB/DuckDB/ColumnView.rakumod   零装箱列视图（0.6.8 起是真惰性）
+lib/DB/DuckDB/Appender.rakumod     批量写入
+lib/DB/DuckDB/VarcharShim.rakumod  VARCHAR/时间/DECIMAL shim 的构建、缓存、ABI 校验
+lib/DB/DuckDB/VarcharShim/Native.rakumod  shim 的 NativeCall 声明（join-varchar / join-temporal / join-decimal）
+lib/DB/DuckDB/Arrow.rakumod        Arrow C data interface 只读视图 + memcpy 绑定
+lib/DB/DuckDB/ArrowShim.rakumod    Arrow 释放回调用的小 shim（Windows 上必需）
+resources/duckdb-varchar-shim.c    自包含 C：string_t 布局解包 + 时间渲染 + DECIMAL 渲染
+resources/duckdb-arrow-shim.c      Arrow release 回调
+resources/duckdb-result-shim.c     by-value 结果结构的辅助
+tools/perf/*.raku|*.ps1            基准与探针（见 §9）
+t/01..13-*.rakutest                测试，13 个，可单独 raku 运行
+```
+
+---
+
+## 3. 版本演进（只列对性能有实质影响的）
+
+| 版本 | 内容 | 关键数字 |
+|---|---|---|
+| 0.6.0 | 列式读取 + Appender 填充 + 并行解码雏形 | 读路径从逐值解码改为 chunk/vector |
+| 0.6.1 | `column-arrays(:parallel)` | 按列并行解码 |
+| 0.6.4 | 惰性 `column-views`、点查修复 | 未读列零成本 |
+| 0.6.5 | VARCHAR 走 join+split 缓冲 | `column()` 2.7–3.4× |
+| 0.6.6 | Arrow C data interface 视图；修 chunk 所有权泄漏 | 修复每轮约 23 MB 泄漏（200k 行 × 多轮，累计 4.9 GB 量级） |
+| 0.6.7 | 按列权重切分并行、流式双缓冲预取 | 首块可用 28 ms → 7.4 ms（1M×4 列） |
+| 0.6.8 | 真惰性视图；META6 补 provides/resources、去 BOM | — |
+| 0.6.9 | DATE/TIME/TIMESTAMP 从整数载荷渲染（shim ABI 4） | DATE 8.38→1.38、TIMESTAMP 23.35→1.22、TIME 4.58→1.27 µs/值 |
+| 0.7.0 | DECIMAL 在 C 里渲染、ENUM 查字典（ABI 5） | DECIMAL(9,2) 2.45→1.23、(18,4) 3.52→1.24、(38,10) 9.42→1.48、ENUM 2.71→0.61 µs/值 |
+| 0.7.1 | 修 Linux 安装（msvcrt/libc 依赖误判）、shim 并发构建加固 | 见 §7.10–7.12 |
+
+---
+
+## 4. 性能基线（0.7.1，1M 行，单进程单模式，best-of 3）
+
+### 4.1 列读取（µs/值）
+
+| 类型 | 当前 | 说明 |
+|---|---:|---|
+| BIGINT | 0.8–1.0 | `to-list` 类型特化后 1.71 s → 0.97 s |
+| VARCHAR short（2 字符） | 0.95–0.96 | 惰性视图与 eager 持平 |
+| VARCHAR long（91 字符） | 1.25–1.33 | 视图反而快 6% |
+| VARCHAR 中文（5 字符） | 1.05–1.13 | 视图快 7% |
+| DATE | 1.38 | 参照 `::VARCHAR` 1.30 |
+| TIMESTAMP | 1.22 | — |
+| TIME | 1.27 | — |
+| DECIMAL(9,2) | 1.23 | 参照 1.27 |
+| DECIMAL(18,4) | 1.24 | 参照 1.24 |
+| DECIMAL(38,10) | 1.48 | 参照 1.42 |
+| ENUM | **0.61** | 比 VARCHAR 通道快一倍，零分配 |
+
+多列（µs/行）：时间三列 `.arrays` 4.78（原 35.88）；DECIMAL+ENUM 四列 `.arrays` 8.28（原 18.3–22）。
+
+### 4.2 语句与写入
+
+| 场景 | 数字 |
+|---|---|
+| `SELECT 1` × 500（仅 execute + destroy） | 0.090 ms/次 |
+| prepared 复用 + bind + execute（纯 C） | 0.387 ms/次 |
+| 现有 Raku 层 prepared（含 Result + 解码） | 0.486 ms/次 |
+| Appender 写 10 万行 × 4 列 | 330 ms |
+| 多值 INSERT（1000 行/句，事务内） | 6 453 ms（**19.5×** 慢于 Appender） |
+
+结论：语句固定成本的大头在 `execute` 本身，不在 `prepare`；Raku 层相对纯 C 只多 0.07–0.10 ms/语句。
+**单行点查不需要再优化**，逐值 `.at()` 的 8.7 µs/值只影响大循环遍历，那种场景应改用 `.chunks` / `to-list`。
+
+---
+
+## 5. 架构要点（改代码前必读）
+
+1. **`duckdb_result` 按固定 48 字节结构体映射**（LP64：3 个 `idx_t` + 3 指针），加载时断言尺寸。
+   ABI 变了要立刻炸，而不是悄悄踩内存。
+2. **结果只走 chunk/vector API**。`duckdb_result_chunk_count` / `duckdb_fetch_chunk` 拿
+   `duckdb_data_chunk`，直接读 vector 数据缓冲。**不要用 `CStruct` 数组元素访问**——NativeCall
+   在 Windows 上会 fault，一律用 `uint32`/`uint64` 视图逐字段解剖。
+3. **禁止按值返回/接收结构体**，唯一例外是那两个仍声明 by-value `duckdb_result` 的访问器，
+   走 `DB::DuckDB::Bridge` 把同样 48 字节当指针传。NativeCall 的 by-value marshalling 在 MS x64
+   碰巧能跑，在 SysV 下会被误编译（表现为 DuckDB 内部 `unique_ptr` NULL 崩溃）。
+4. **值的文本与 DuckDB 自己的 `CAST(x AS VARCHAR)` 逐字节一致**，不转 Raku `Date`/`DateTime`/`Rat`。
+   精确性优先，需要结构化时在调用点自己转。
+5. **shim 全程可选**。没编译器就回落纯 Raku，同一份数据两条路的 digest 必须相等（测试里逐字节比对）。
+   `DB::DuckDB::Result` 的默认 `abi=0`，只有 shim 真正可用才把 ABI 抬上去。
+6. **shim ABI 版本 = 契约**。当前 **5**。新增通道必须：C 侧加函数 → `SHIM-ABI` 加一 →
+   `Result.rakumod` 的探测条件同步（如 `$abi >= 4`）→ 加 digest 三路径比对测试。
+   **kind 编码一律从 1 起**：`0` 在 Raku 里是假值，`elsif` 分支会静默跳过（0.6.9 踩过）。
+7. **prepared 语句按连接缓存**，连接销毁时一并销毁；`close` 兜底清理调用者忘 `finish` 的连接，
+   否则 DuckDB 不会释放文件锁。
+8. **Alien 依赖是钉死的**（`Alien::Libduckdb:ver<1.1.0>` = libduckdb 2.0.0）。C API 跨大版本不
+   ABI 稳定（枚举重编号、访问器改按值传）。升级流程：读 `duckdb.h` → 核对 result 结构布局 →
+   跑 `t/` → 再 bump pin。运行时还有第二道防线：加载后校验 major 版本，非 2.x 直接拒绝启动。
+
+---
+
+## 6. 已否决的方案（不要再花时间）
+
+| 候选 | 结论 | 依据 |
+|---|---|---|
+| 列视图"20× 提升" | 概念错误 | 真实收益是「未读列零成本」，不是 20×；读到的列仍是 0.8–3.2 µs/值 |
+| VARCHAR 跨段合并解码 | 否决 | 想回收的 16% 在 0.6.4 换实现后已消失，现差异 +1% 到 −7%；合并要先 memcpy 91 MB/列，净负 |
+| 惰性 views 内存缓升（怀疑泄漏） | 非泄漏，不优化 | 200k×3 列 200 轮外部采样：斜率逐段衰减、后段 r²≈0，平台不到 1 GB；三列 98 块若真漏早就 GB 级。是 Rakudo GC 高水位 + DuckDB 延迟回收 |
+| 弃用 `DB` role 自写 API | 否决 | 点查场景 15–20%，其余 <5%；role 是薄壳，真正决定性能的是 API 形态（列式/流式/零拷贝），保留 role 也能加 |
+| 去装箱（弃用 Raku 装箱类型） | 伪命题 | 装箱不是瓶颈；瓶颈是逐值方法调用与字符串构造 |
+| `nqp::` 下沉热循环 | 仅可选 | 收益不抵可读性损失，且 `nqp::collectgarbage` 在 Rakudo 2026.09 已不存在 |
+| `RakuAST` 优化 | 无用 | 只作用于编译期，与运行期解码无关 |
+| DECIMAL 用纯 Raku 定点渲染 | 搬进 C | 纯 Raku 单值格式化 1.71 µs > DuckDB 自己格式化 1.19 µs；在 Raku 里逐值拼十进制文本注定输 |
+| 写入路径继续压（P3） | 主动搁置 | 收益不抵复杂度，Appender 已比多值 INSERT 快 19.5× |
+| VARCHAR 批量造 `Str` | 暂不做 | 判定线是 <0.4 µs/值，实测未达 |
+
+---
+
+## 7. 踩过的坑（复现过一次就别再踩）
+
+1. **`kind` 从 0 起 → 分支不进**：`0` 在 Raku 为假，`elsif ... -> $kind` 直接跳过，DATE 悄悄回落逐值解码。
+2. **C 的整数除法向零截断**：1970 年前的秒数会差一天。shim 里统一用 `dkd_floor_div` 向负无穷取整。
+3. **`DECIMAL(9,9)` 打印 `.5` 而非 `0.5`**：判据是 `width == scale`。DuckDB 没写进文档，是拿 `::VARCHAR`
+   逐类型比出来的；C 与 Raku 两条路都要有这条判断。
+4. **hugeint 负数低位为正时算错**：高字 `-1` 只在低位也为负时才是 int64 符号扩展；
+   否则 -10^19 会读成 8446744073709551616。
+5. **文本格式四处不是「补零就完事」**：公元前是 `0001-12-31 (BC)`；`24:00:00` 合法；
+   小数部分去尾零（`01:02:03.000400` → `01:02:03.0004`）；TIMESTAMP 最多 6 位、TIMESTAMP_NS 最多 9 位。
+6. **`TIMESTAMP_TZ` / `TIME_TZ` 不能从 payload 复现**：文本含会话时区，只能走 DuckDB 自己渲染
+   （`TIMEZONE` 变更后要刷新偏移）。
+7. **Windows 上 `libduckdb` 实际 dll 名是 `duckdb.dll`**，且不需要 MSVC `.lib`（运行时 `LoadLibrary`）。
+8. **跨线程 `Hash` 会丢键**：并行解码时共享 Hash 必须在主线程预建。
+9. **PowerShell 的 CLIXML 噪声**：从 Raku 拉 PowerShell 子进程会把父控制台打成一堆 XML。
+   取进程 RSS 之类要外部采样（见 `tools/perf/probe-views-rss.ps1`），命令输出用 `cmd /c` + `Where-Object` 过滤。
+10. **zef / raku-pm 会扫描源码里的 `is native('...')` 字面量**，全部当硬依赖。写 `is native('msvcrt')`
+    → Linux 上装不上（缺 msvcrt）；写 `is native('libc')` → Windows 上装不上（缺 libc）。
+    **正确做法**：名字用常量拼出来，例如 `my constant CLIB = $*DISTRO.is-win ?? 'msvc' ~ 'rt' !! 'libc' ~ '.so.6';`
+11. **NativeCall 会自动给裸名字加 `lib` 前缀**：裸 `libc` 变成找 `liblibc.so`（不存在）。
+    带点的名字（如 `libc.so.6`）才按原样使用。
+12. **`.modified` 在本 Rakudo 对刚写入的文件可能返回负 Instant**，拿它判新旧会误把新库当陈旧库删掉。
+    缓存过期判断改用文件名里编码的 epoch 秒（`lib-epoch`）。
+13. **共享 shim 库被进程映射时 `unlink` / `rename` 会失败**（Windows 更明显）。这不是 bug，
+   驱动器会自动落到私有名继续工作；缓存复用实测 306 ms 命中、13 次测试只留一份库。
+
+---
+
+## 8. 未完成事项（按 ROI 排序）
+
+### 8.1 Parquet 直读写 —— 端到端最大未做项
+DuckDB 的 Parquet 读写完全没接。预期做法：`COPY ... TO/FROM` 之外，直接用
+`duckdb_read_parquet` 之类的表函数把结果当普通 result 读；写入侧可考虑 `Appender` 到底层表后 `COPY`。
+没有现成探针，需要先测「读 Parquet vs 读同数据 DuckDB 表」的差距再决定。
+
+### 8.2 VARCHAR 批量造 Str —— 判定线未达
+判定条件是 <0.4 µs/值，当前 0.95–1.33。要再往下只能减少逐值 `substr`（已确认瓶颈在 Raku `substr`，
+不在 C shim）。**没想清楚之前不要动。**
+
+### 8.3 README 与代码不同步（交接时点）
+- `## Status` 仍写 *Not implemented (yet): … `Appender`* —— 实际 Appender 早已实现并有 `t/05-appender.rakutest`
+- `## Requirements` 写 *tested on Rakudo 2025.06, Windows 11* —— 实际双平台 2026.09 验证通过
+- 顺手可清：`VarcharShim.rakumod` 里 `stamp-file` / `abi-stamp` 已无调用方
+
+### 8.4 Arrow 在「无 shim」路径上的释放
+`DB_DUCKDB_ARROW_SHIM` 构建不出来时走 Raku 回调，README 承认这在 Windows 上会泄漏。
+当前环境有 gcc，不会触发；要修需要研究 `duckdb_arrow_release` 的所有权语义。
+
+### 8.5 shim 缓存目录清理
+`~/.local/share/DB-DuckDB`（或 `DB_DUCKDB_SHIM_CACHE`）会留下历史 ABI 的
+`libduckdb-varchar-shim.dll` / `.so` 与旧的 `libduckdb-varchar-shim.dll.bak`。
+无 `.abi` 戳的库会被自动跳过，不影响功能；想清理可手工删，或等 1 小时后自动 trim。
+
+---
+
+## 9. 复核命令
+
+```powershell
+# 全测试（Windows）
+cd C:\Users\Admin\DB-DuckDB
+Get-ChildItem t\*.rakutest | Sort-Object Name | ForEach-Object {
+    $o = cmd /c "C:\rakudo\bin\raku.exe -Ilib $($_.FullName) 2>&1"
+    "$($_.Name) notok=$(($o | Select-String '^not ok').Count)"
+}
+
+# 读写基准
+raku -Ilib tools/perf/bench-write.raku <sql|prepared|insert-rows|exec-many|appender> 100000 1000
+raku -Ilib tools/perf/bench-varchar-shapes.raku
+raku -Ilib tools/perf/bench-temporal.raku 1000000
+raku -Ilib tools/perf/probe-dec-enum.raku 1000000
+
+# 惰性视图内存曲线（外部采样子进程 RSS，别在 Raku 里拉 PowerShell）
+powershell -File tools/perf/probe-views-rss.ps1 -Rows 200000 -Rounds 200 [-Path chunks]
+
+# 并发安全（首建缓存时多进程同时跑）
+1..6 | ForEach-Object { Start-Job { cd C:\Users\Admin\DB-DuckDB; cmd /c "C:\rakudo\bin\raku.exe -Ilib t\13-decimal-enum.rakutest" } } | Wait-Job | Receive-Job
+```
+
+WSL 侧：
+
+```sh
+export PATH=/home/zby/.rakubrew/versions/moar-2026.09/install/bin:/home/zby/.local/bin:$PATH
+cd /mnt/c/Users/Admin/DB-DuckDB
+zef install . --install-to=inst#/tmp/dkd-test-$$ --force
+```
+
+---
+
+## 10. 发布约定
+
+- **版本号**：SemVer。pre-1.0 阶段 minor 同时承载新功能与行为变更；只有破 `DB` role 契约时才升 `api`。
+- **每次发布**：`META6.json` 版本 + `CHANGES.md` 新段（Fixed / Changed / Added，附实测数字）。
+- **提交风格**：`<area>: <what> (<version>)`，例如 `Render DECIMAL in C and decode ENUM by dictionary (0.7.0)`。
+- **必跑门槛**：13 个测试全绿 + Windows 与 WSL 双平台（Linux 首次安装容易漏，0.7.1 就是漏在这里）。
+- **新增 shim 通道清单**：C 函数 → `SHIM-ABI` +1 → `Result` 探测条件 → digest 三路径比对（C / 纯 Raku / 无 shim）→ 更新 README 的 *Design notes* 与 *Type mapping*。
+
+---
+
+## 11. 交接检查清单
+
+- [x] 工作区干净，`f66db4e` 已推 `origin/master`
+- [x] Windows：13 个测试 notok=0
+- [x] WSL Ubuntu：`zef install` Testing [OK] → Installing
+- [ ] Parquet 直读写（未做）
+- [ ] README 两处过时描述（§8.3）
+- [ ] `stamp-file` / `abi-stamp` 死代码清理
+
+---
+
+## 12. 提交历史（近 18 条）
+
+```
+f66db4e Fix Linux install and harden the shim cache (0.7.1)
+3be12d3 Render DECIMAL in C and decode ENUM by dictionary (0.7.0)
+7c1bdd7 Add a DECIMAL/ENUM probe and record what it says
+8c36bb5 Add the temporal benchmark and record the measured numbers
+c3aff07 Decode DATE/TIME/TIMESTAMP from their integer payload (0.6.9)
+f4b04e3 Record the two rejected candidates; replace the broken view probes
+52fadb9 fix: drop the UTF-8 BOM from META6.json
+b073e40 Arrow module in META6; exports reachable by full name (0.6.8)
+41ae064 docs: bring README in line with 0.6.6/0.6.7
+d16ab4f Parallel decode by column weight; double-buffer streaming prefetch
+e8b826a Arrow C data interface view + fix chunk ownership leak
+a4fcb07 VARCHAR: decode via join+split, drop per-value subbuf, decode lazy columns straight into output
+c180ece perf(read): lazy column-views, plus two point-access fixes (0.6.4)
+7914693 perf(read): cache the readable payload run instead of probing per value in the VARCHAR shim
+3e9bf2b docs(write): measured write numbers, split by Rat coercion
+d742c19 perf(write): column-type driven appender filler, insert-rows 3x faster
+eb118a2 feat(read): parallel column decode for materialised results (0.6.1)
+79e1cf8 docs: mark P1-5 and P1-6 as implemented in 0.6.0
+```
