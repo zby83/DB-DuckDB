@@ -23,7 +23,7 @@ SQL
 
 my $res = $conn.query('SELECT id, v, s, flag, maybe, lst, st FROM wide');
 
-plan 15;
+plan 17;
 
 my $c0 = arrow-chunk($res, 0);
 is $c0.columns, 7, 'chunk has one child per column';
@@ -62,6 +62,28 @@ $uc.free;
     my $c = DB::DuckDB::Arrow::arrow-chunk($conn.query('SELECT i FROM range(3) tbl(i)'), 0);
     is $c.length, 3, 'arrow-chunk callable by full name';
     $c.free;
+}
+
+# The in-Raku release path has to work on a box without a compiler, and it
+# used to leak one native call stub per chunk (69 MB over ~1500 releases before
+# 0.8.1).  Force it with the switch, then check the rows still decode and the
+# chunks still line up.  `DB_DUCKDB_NO_ARROW_SHIM` is read per call, so the
+# setting only has to be alive while the chunks are released.
+{
+    %*ENV<DB_DUCKDB_NO_ARROW_SHIM> = '1';
+    LEAVE %*ENV<DB_DUCKDB_NO_ARROW_SHIM>:delete;
+
+    my $q = $conn.query('SELECT id, s FROM wide');
+    my @firsts;
+    my $rows = 0;
+    with-arrow-chunks($q, -> $c, $i {
+        $rows += $c.length;
+        @firsts.push: $c.column(0).ints.head;
+    });
+
+    is $rows, 10000, 'the no-shim release path covers every row';
+    is-deeply @firsts.List, (0, 2048, 4096, 6144, 8192),
+              'and walks the chunks in order';
 }
 
 done-testing;

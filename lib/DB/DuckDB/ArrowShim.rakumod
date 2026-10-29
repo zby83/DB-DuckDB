@@ -126,6 +126,10 @@ our sub shim-lib(--> Str) is export
     return $lib-path if $probed;
     $probed = True;
 
+    # Same escape hatch as the VARCHAR shim: lets a caller (or a test) force
+    # the in-Raku release path without waiting for a compiler to go missing.
+    return $lib-path = '' if %*ENV<DB_DUCKDB_NO_ARROW_SHIM>;
+
     if %*ENV<DB_DUCKDB_ARROW_SHIM> -> $explicit {
         return $lib-path = $explicit
             if $explicit.chars && $explicit.IO.e;

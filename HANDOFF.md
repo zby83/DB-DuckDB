@@ -6,18 +6,21 @@
 > （提交 `f22811a`），Windows 13 测试与 WSL `zef install` 双平台复核通过。
 > **0.8.0 补记**：§8.1 的 Parquet 直读写已落地（`DB::DuckDB::Parquet` + 驱动/连接方法），
 > 实测读 Parquet 与读表同速、写 1M×4 列 0.033 s，详见 §8.1 与 CHANGES 0.8.0。
+> **0.8.1 补记**：§8.4 的 Arrow 无 shim 释放泄漏已修（缓存 callable，+69 MB → +2 MB），
+> 并补 `DB_DUCKDB_NO_ARROW_SHIM=1`。
 
 ---
 
 ## 0. 三十秒版本
 
 一个 Raku 的 DuckDB 驱动（NativeCall 绑定 libduckdb 2.x，实现 `DB` role）。
-当前 0.8.0 的状态：**读取路径的性能改造已收尾**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
-都有 C 通道从原生载荷直接渲染；Parquet 读写已在 0.8.0 接上（走 SQL 层，见 §8.1）。
+当前 0.8.1 的状态：**读取路径的性能改造已收尾**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
+都有 C 通道从原生载荷直接渲染；Parquet 读写已在 0.8.0 接上（走 SQL 层，见 §8.1）；
+Arrow 无 shim 路径的释放泄漏在 0.8.1 修掉（§8.4）。
 
-- 14 个测试文件（403 个断言），Windows 与 WSL Ubuntu 双平台全绿
+- 14 个测试文件（405 个断言），Windows 与 WSL Ubuntu 双平台全绿
 - 无 C 编译器时全线回落到纯 Raku，功能不变、只是慢
-- 遗留：VARCHAR 批量造 Str（判定线未达，§8.2）；Arrow 无 shim 路径的释放（§8.4）；shim 缓存清理（§8.5）
+- 遗留：VARCHAR 批量造 Str（判定线未达，§8.2）；shim 缓存清理（§8.5）
 
 ---
 
@@ -226,9 +229,14 @@ COPY 写每行快约 400 倍。
 - `## Requirements` 写 *tested on Rakudo 2025.06, Windows 11* —— 实际双平台 2026.09 验证通过
 - 顺手可清：`VarcharShim.rakumod` 里 `stamp-file` / `abi-stamp` 已无调用方
 
-### 8.4 Arrow 在「无 shim」路径上的释放
-`DB_DUCKDB_ARROW_SHIM` 构建不出来时走 Raku 回调，README 承认这在 Windows 上会泄漏。
-当前环境有 gcc，不会触发；要修需要研究 `duckdb_arrow_release` 的所有权语义。
+### 8.4 Arrow 在「无 shim」路径上的释放 —— 0.8.1 已修
+根因不是所有权语义，而是 **`nativecast(:(Pointer), $ptr)` 每次都会造一个新的 native call
+stub，且 VM 不回收**。实测：release 指针在所有 chunk 上是同一个（245 个 chunk 只有 1 个不同
+值），所以按指针值缓存 Code 即可，一次 cast 终身复用；`Lock` 只保护首次填充。
+
+对比（60 轮 × 5 万行，约 1500 次释放）：修前 +69 MB，修后 +2 MB（GC 噪声），有 shim 时 +5 MB。
+同时补了 `DB_DUCKDB_NO_ARROW_SHIM=1`（此前 Arrow 没有对应 VARCHAR 的禁用开关），
+`t/11` 增加 2 条断言专测这条路径，否则它只能靠「机器上没有编译器」偶然触发。
 
 ### 8.5 shim 缓存目录清理
 `~/.local/share/DB-DuckDB`（或 `DB_DUCKDB_SHIM_CACHE`）会留下历史 ABI 的
@@ -287,6 +295,7 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 - [x] Windows：13 个测试 notok=0
 - [x] WSL Ubuntu：`zef install` Testing [OK] → Installing
 - [x] Parquet 直读写 —— 0.8.0
+- [x] Arrow 无 shim 释放泄漏 —— 0.8.1
 - [x] README 两处过时描述（§8.3）—— 0.7.2
 - [x] `stamp-file` / `abi-stamp` 死代码清理 —— 0.7.2
 

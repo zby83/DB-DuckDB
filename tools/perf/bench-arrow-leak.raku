@@ -26,7 +26,10 @@ sub rss-mb(--> Int) {
     my $status = try slurp '/proc/self/status';
     return 0 without $status;
     for $status.lines {
-        return ($1.Numeric / 1024).Int if /^ 'VmRSS: ' (\d+)/;
+        # /proc/self/status separates the label from the value with a tab (and
+        # pads with spaces), so a literal single space after the colon matches
+        # nothing and the whole column read as 0.
+        return ($0.Numeric / 1024).Int if /^ 'VmRSS:' \s+ (\d+)/;
     }
     0;
 }

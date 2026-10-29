@@ -49,6 +49,7 @@ my Bool $SHIM-PROBED = False;
 
 sub shim-release-fn()
 {
+    return Nil if %*ENV<DB_DUCKDB_NO_ARROW_SHIM>;
     return $SHIM-RELEASE if $SHIM-PROBED;
     $SHIM-PROBED = True;
     $SHIM-RELEASE = try {
@@ -60,6 +61,35 @@ sub shim-release-fn()
     $SHIM-RELEASE;
 }
 
+# Release callback pointers are stable for the lifetime of the library: DuckDB
+# hands out one function for every chunk it converts (measured: a single
+# distinct pointer across 245 chunks of five different results).  That matters
+# because `nativecast(:(Pointer), $ptr)` builds a fresh native call stub every
+# time it runs, and those stubs are never reclaimed -- the in-Raku path grew
+# 69 MB over ~1500 releases, which is what the shim was hiding.  Caching one
+# stub per distinct pointer removes the growth entirely without needing a
+# compiler.
+#
+# The cache is keyed by the pointer value, so a library that really does use
+# several release functions still gets one stub each.  A lock guards the fill
+# only; lookups after the first are plain hash reads.
+my %RELEASE-CACHE{Int};
+my $RELEASE-LOCK = Lock.new;
+
+sub raku-release(Pointer $addr --> Nil)
+{
+    my $root = nativecast(ArrowArray, $addr);
+    my $fn = $root.release-fn;
+    return unless $fn.defined && $fn.Int;
+
+    my $key = $fn.Int;
+    my $code = %RELEASE-CACHE{$key}
+        // $RELEASE-LOCK.protect: { %RELEASE-CACHE{$key} //= nativecast(:(Pointer), $fn) };
+
+    $code($addr);
+    Nil;
+}
+
 sub release-array(Pointer $addr --> Nil)
 {
     with shim-release-fn() -> &release {
@@ -69,11 +99,7 @@ sub release-array(Pointer $addr --> Nil)
     }
 
     note "ARROW DEBUG: raku release (no shim)" if %*ENV<DB_DUCKDB_ARROW_DEBUG>;
-    my $root = nativecast(ArrowArray, $addr);
-    return unless $root.release-fn.defined && $root.release-fn.Int;
-    my $release = nativecast(:(Pointer), $root.release-fn);
-    $release($addr);
-    Nil;
+    raku-release($addr);
 }
 
 constant ARROW-ARRAY-SIZE = 80;   # 4 x int64 + 6 x pointer

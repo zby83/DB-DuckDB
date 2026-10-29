@@ -15,6 +15,33 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.8.1 - 2026-10-29
+
+### Fixed
+
+* **The Arrow release callback no longer grows the process on machines without a C compiler.**
+  `ArrowArray.release` is a function pointer, so it can only be called from Raku by
+  `nativecast`-ing the address to a callable -- and every `nativecast` builds a fresh native
+  call stub that the VM never reclaims. A 60-round loop over 50k-row results (about 1500
+  releases) grew by 69 MB with the shim disabled; the same loop now grows by 2 MB, which is GC
+  noise. The fix is not a new dependency: DuckDB uses one release function for every chunk it
+  converts (measured: a single distinct pointer across 245 chunks from five results), so the
+  callback is now cast once per distinct pointer and cached, with a `Lock` around the fill. A
+  library that genuinely uses several release functions still gets one stub per pointer.
+* On Linux the same 40-round loop grows with *and* without the shim (+54 MB against +42 MB), so
+  that growth is the allocator/GC holding pages rather than the release path. The Windows
+  numbers are the ones that isolate the bug: +69 MB before, +2 MB after.
+* `tools/perf/bench-arrow-leak.raku` reported `rss=0` on Linux because `/proc/self/status`
+  separates the label from the value with a tab and the pattern expected a single space.
+
+### Added
+
+* **`DB_DUCKDB_NO_ARROW_SHIM=1`**, the Arrow counterpart of `DB_DUCKDB_NO_VARCHAR_SHIM`. It
+  skips the build and the load entirely, which is what makes the in-Raku release path testable
+  rather than only reachable by accident on a compiler-less box.
+* `t/11-arrow.rakutest` now exercises that path: 10k rows are walked with the shim forced off,
+  checking that every chunk still decodes and arrives in order (17 assertions, was 15).
+
 ## 0.8.0 - 2026-10-29
 
 ### Added

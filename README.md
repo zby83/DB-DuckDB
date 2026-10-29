@@ -78,8 +78,8 @@ struct return (see *Design notes*).
   find it: a prebuilt archive in seconds, a cmake source build as fallback
   (5-20 minutes). `zef` resolves both automatically.
 * *Optional:* a C compiler for the `VARCHAR` and Arrow shims. It is not required - without
-  one the driver just logs a note and uses the slower pure Raku decoders (and the Raku
-  Arrow release callback, which leaks on Windows). Set
+  one the driver just logs a note and uses the slower pure Raku decoders (and the pure Raku
+  Arrow release callback, which caches its callable per release pointer since 0.8.1). Set
   `DB_DUCKDB_CC` if the compiler is not called `cc`/`gcc`/`clang` and not in one
   of the usual Windows toolchain directories.
 
@@ -401,12 +401,18 @@ each value out, which on 200k rows is 6.3 s against 1.7 s for the bulk
 nested types, for passing data to other libraries, or when you want the Arrow
 buffers as they are.
 
-Releasing an Arrow array means calling a callback pointer, and doing that from
-Raku leaked on Windows (~174 MB to ~711 MB over 30k releases); the small
-`resources/duckdb-arrow-shim.c` moves the indirect call to the C side and keeps
-it flat. It is built on demand next to the VARCHAR shim. `DB_DUCKDB_ARROW_SHIM`
-points at a prebuilt library, `DB_DUCKDB_ARROW_DEBUG=1` logs which release path
-is taken.
+Releasing an Arrow array means calling a callback pointer stored inside the
+struct. Doing that from Raku naively leaked on Windows (~174 MB to ~711 MB over
+30k releases, because each `nativecast` to a callable builds a stub the VM
+never reclaims). Two things fix it: `resources/duckdb-arrow-shim.c` moves the
+indirect call to C, and -- for machines without a compiler -- the in-Raku path
+now caches one callable per release pointer instead of building one per chunk.
+DuckDB uses a single release function for every chunk it produces, so that
+cache holds exactly one entry; the no-shim path measured +69 MB over ~1500
+releases before and +2 MB after (GC noise). It is built on demand next to the
+VARCHAR shim. `DB_DUCKDB_ARROW_SHIM` points at a prebuilt library,
+`DB_DUCKDB_NO_ARROW_SHIM=1` forces the in-Raku path, `DB_DUCKDB_ARROW_DEBUG=1`
+logs which release path is taken.
 
 A chunk fetched from the result is owned by the caller: `arrow-chunk` destroys
 it right after the conversion has copied the data into Arrow-owned buffers, so
@@ -476,6 +482,7 @@ Parquet file costs what reading the equivalent table costs, within noise.
 | `DB_DUCKDB_NO_COLUMN_VIEW=1` | `column-views` falls back to plain `column-arrays` (decodes eagerly, holds nothing) |
 | `DB_DUCKDB_ARROW_DEBUG=1` | log which Arrow release path is taken |
 | `DB_DUCKDB_ARROW_SHIM` | path of a prebuilt Arrow release shim |
+| `DB_DUCKDB_NO_ARROW_SHIM=1` | never build or use the Arrow shim; release through the cached in-Raku callback |
 | `DB_DUCKDB_LIB` | path of the libduckdb to load |
 | `DB_DUCKDB_NO_VARCHAR_JOIN=1` | per-value `VARCHAR` decoding, no join buffer |
 | `DB_DUCKDB_NO_VARCHAR_SHIM=1` | no C shim at all, pure Raku decoder |
