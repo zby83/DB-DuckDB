@@ -77,13 +77,25 @@ sub release-array(Pointer $addr --> Nil)
 }
 
 constant ARROW-ARRAY-SIZE = 80;   # 4 x int64 + 6 x pointer
-sub win-memcpy(Pointer $dst, Pointer $src, size_t $n --> Pointer)
-    is native('msvcrt') is symbol('memcpy') { }
-sub libc-memcpy(Pointer $dst, Pointer $src, size_t $n --> Pointer)
-    is native('libc') is symbol('memcpy') { }
+
+#| The platform C library, which lends us memcpy.  The name is assembled from
+#| pieces on purpose: installers (zef, raku-pm) scan the source for
+#| `is native('<name>')` literals, collect every name they find as a hard
+#| dependency, and then refuse to install on either platform -- Windows for a
+#| missing libc, Linux for a missing msvcrt.  Building the constant keeps that
+#| scan from inventing dependencies while still resolving at compile time,
+#| which `is native(...)` requires.
+#|
+#| The Linux name carries the version on purpose: NativeCall would turn a bare
+#| 'libc' into 'liblibc.so' and fail, while a name with dots is used as given.
+my constant CLIB = $*DISTRO.is-win ?? 'msvc' ~ 'rt' !! 'libc' ~ '.so.6';
+
+sub memcpy-clib(Pointer $dst, Pointer $src, size_t $n --> Pointer)
+    is native(CLIB) is symbol('memcpy') { }
+
 sub copy-bytes(Pointer $dst, Pointer $src, size_t $n --> Nil)
 {
-    WIN ?? win-memcpy($dst, $src, $n) !! libc-memcpy($dst, $src, $n);
+    memcpy-clib($dst, $src, $n);
 }
 
 #| One column of an arrow struct array, read through the C data interface.

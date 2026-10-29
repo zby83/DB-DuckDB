@@ -15,6 +15,27 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.7.1 - 2026-10-29
+
+### Fixed
+
+* **Installers no longer invent a `msvcrt` dependency on Linux, or a `libc` one on Windows.**
+  `Arrow.rakumod` asked for `memcpy` through a literal `is native('msvcrt')`; zef and raku-pm
+  scan the source for those literals and treat every hit as a hard dependency, so the module
+  refused to install on Linux with "missing 1 native library: msvcrt".  The name is now built
+  in a constant out of platform-sized pieces, which leaves that scan empty while still
+  resolving at compile time.  On Linux the constant is `libc.so.6`, because NativeCall would
+  have turned a bare `libc` into `liblibc.so`, which does not exist.
+* **Concurrent first-time shim builds no longer corrupt each other.** Two processes compiling
+  the shim at the same moment both wrote the shared file name, so one lost its output
+  (`Permission denied` on Windows) and the cache stamp could describe a library that was no
+  longer there.  A build now lands under a private `...-<pid>-<epoch>` name and is moved onto
+  the shared name only when that name is free, so the cache is safe to share between
+  processes.  `.abi` stamps are checked per file, and a library built in the last hour is
+  never pruned, since another process may be about to load exactly that one.
+* `t/10-varchar-join.rakutest` looked for the cache stamp under the shared library name, so it
+  reported a failure whenever the shim legitimately lived under a private name.
+
 ## 0.7.0 - 2026-10-29
 
 ### Changed

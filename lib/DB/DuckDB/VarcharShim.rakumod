@@ -51,6 +51,108 @@ sub shim-target(--> IO::Path)
 #| rebuilt instead of being loaded and then failing on a missing symbol.
 our constant SHIM-ABI = 5;
 
+#| Directories the compiled library may live in, in order of preference: the
+#| configured cache, an ABI-specific subdirectory of it, then the temp
+#| directory.  The fallbacks exist because Windows will not let a .dll be
+#| replaced while another process has it loaded -- the link step then fails
+#| with "Permission denied", which used to leave the driver without the shim
+#| (and 2-6x slower on string, temporal and decimal columns) for good.
+sub cache-candidates(--> List)
+{
+    my $base = cache-dir();
+    $base, $base.add("abi-{SHIM-ABI}"), $*TMPDIR.add("DB-DuckDB-shim-{SHIM-ABI}");
+}
+
+sub lib-file(IO::Path $dir --> IO::Path)   { $dir.add('libduckdb-varchar-shim' ~ native-ext()) }
+sub stamp-file(IO::Path $dir --> IO::Path) { $dir.add('libduckdb-varchar-shim.abi') }
+
+#| ABI stamp belonging to one library file.  It has to be per file, not per
+#| directory: a directory can hold the old shared library (locked by another
+#| process, impossible to replace) next to fresh per-process builds, and a
+#| directory-wide stamp would then vouch for the stale one.
+sub lib-stamp(IO::Path $lib --> IO::Path) { IO::Path.new($lib.absolute ~ '.abi') }
+
+#| ABI a library was built for, '' when unknown (no stamp, or an old build).
+sub lib-abi(IO::Path $lib --> Str)
+{
+    my $stamp = lib-stamp($lib);
+    return '' unless $stamp.e;
+    (try { $stamp.slurp.trim }) // '';
+}
+
+#| Libraries in this directory, newest first: the shared name, then the
+#| per-process builds left behind when the shared name was mapped by another
+#| process and could not be replaced.  Loading any of them is fine -- they all
+#| come from the same source -- so a directory holding only a left-over
+#| private build still counts as a cache hit instead of a rebuild on every
+#| run.
+sub cached-libs(IO::Path $dir --> List)
+{
+    my $canon = lib-file($dir);
+    my @private = $dir.d
+        ?? quietly {
+                dir($dir).grep({
+                    .f
+                    && .basename.starts-with('libduckdb-varchar-shim-')
+                    && .basename.ends-with(native-ext)
+                    && .basename ne $canon.basename
+                }).sort({ (try { .modified.Instant } // 0) }).reverse
+            }
+        !! ();
+    my @out;
+    @out.push: $canon if $canon.e;
+    @out.append: |@private;
+    @out.List;
+}
+
+#| Epoch seconds encoded in a per-process build name, 0 when the name is the
+#| shared one.  Taken from the name rather than the mtime because this Rakudo
+#| reports a negative Instant for recently written files (see the note on
+#| abi-stamp), which made fresh builds look hours old.
+sub lib-epoch(IO::Path $lib --> Int)
+{
+    my $b = $lib.basename;
+    return 0 unless $b.starts-with('libduckdb-varchar-shim-');
+    my @nums = $b.comb(/\d+/, :match);
+    return 0 unless @nums.elems > 1;
+    (try { @nums.tail.Str.Int }) // 0;
+}
+
+#| Keep the cache from growing without bound.  Only libraries older than an
+#| hour are pruned: a build started moments ago by another process is exactly
+#| the one that process is about to load, so deleting it would break a
+#| concurrent run.  Files that cannot be deleted (still mapped) are skipped.
+sub trim-cache(IO::Path $dir, IO::Path $keep)
+{
+    my $cutoff = now.Int - 3600;
+    my @stale = cached-libs($dir).grep({
+        my $epoch = lib-epoch($_);
+        $epoch > 0 && $epoch < $cutoff && .absolute ne $keep.absolute
+    });
+    for @stale -> $lib {
+        try { $lib.unlink }
+        try { lib-stamp($lib).unlink }
+    }
+}
+
+#| True when this directory can be written.  Probed with a throwaway file
+#| rather than by deleting an existing library: on Windows DeleteFile() on a
+#| mapped .dll reports success while merely marking the file for deletion,
+#| which makes the path unusable for every other process -- a "write test"
+#| that silently breaks whoever is using the shim right now.
+sub dir-usable(IO::Path $dir --> Bool)
+{
+    try { $dir.mkdir unless $dir.d };
+    return False unless $dir.d && $dir.w;
+
+    my $probe = $dir.add(".dbd-write-probe-{$*PID}-{now.Int}");
+    try {
+        $probe.spurt('x');
+        $probe.unlink;
+        $probe.e.not;
+    } // False;
+}
+
 #| Stamp recording which ABI the cached library was built for.  It exists
 #| because the mtime comparison below cannot be trusted: this Rakudo returns
 #| a negative Instant for some files (measured: -1.97 for a file written
@@ -100,44 +202,77 @@ sub build-shim(--> IO::Path)
     my $src = shim-source();
     return IO::Path unless $src.defined;
 
-    my $out = shim-target();
-    my $stamp = abi-stamp();
-
     # Up to date only when the library exists *and* was built for the current
     # ABI.  The stamp is written after a successful compile, so a library left
     # behind by an older revision of this driver (or by a failed build) is
     # rebuilt rather than loaded with symbols that no longer match.
-    if $out.e && $stamp.e {
-        my $built = try { $stamp.slurp.trim } // '';
-        return $out if $built eq SHIM-ABI.Str;
+    for cache-candidates() -> $dir {
+        for cached-libs($dir) -> $lib {
+            next unless $lib.e;
+            next unless lib-abi($lib) eq SHIM-ABI.Str;
+            return $lib;
+        }
     }
-
-    $out.parent.mkdir unless $out.parent.e;
 
     my @flags = $*DISTRO.is-win
         ?? ('-O2', '-shared')
         !! ('-fPIC', '-O2', '-shared');
 
-    for compiler-candidates() -> $cc {
-        my @cmd = $cc, |@flags, '-o', $out.absolute, $src.absolute;
-        my $ok = try {
-            my $proc = run(|@cmd, :out, :err);
-            my $err-text = $proc.err.slurp(:close);
-            $proc.out.slurp(:close);
-            note "DB::DuckDB::VarcharShim: $cc exited {$proc.exitcode}:\n$err-text"
-                if $proc.exitcode != 0 && $err-text.chars;
-            $proc.exitcode == 0;
-        } // False;
+    for cache-candidates() -> $dir {
+        next unless dir-usable($dir);
 
-        if $ok && $out.e {
-            try { $stamp.spurt: SHIM-ABI.Str ~ "\n" }
-            return $out;
+        # Never link onto the shared name.  If another process already has
+        # that .dll mapped the link fails with "Permission denied"; if the
+        # file is merely deleted the other process loses the shim mid-query.
+        # Build into a name nobody else can be using, then move it into place
+        # only when the shared name is still free.
+        my $canon = lib-file($dir);
+
+        for compiler-candidates() -> $cc {
+            my $out = $dir.add("libduckdb-varchar-shim-{$*PID}-{now.Int}" ~ native-ext());
+            my @cmd = $cc, |@flags, '-o', $out.absolute, $src.absolute;
+            my $ok = try {
+                my $proc = run(|@cmd, :out, :err);
+                my $err-text = $proc.err.slurp(:close);
+                $proc.out.slurp(:close);
+                note "DB::DuckDB::VarcharShim: $cc exited {$proc.exitcode}:\n$err-text"
+                    if $proc.exitcode != 0 && $err-text.chars;
+                $proc.exitcode == 0;
+            } // False;
+
+            if $ok && $out.e {
+                # Move the fresh build onto the shared name when that name is
+                # free, or when it is held by a library built for an older ABI
+                # (loading that one would fail on a missing symbol anyway).
+                # When the old file is mapped by a live process this fails and
+                # the private name is used instead -- nothing is broken.
+                my $final = $out;
+                my $stale = $canon.e && lib-abi($canon) ne SHIM-ABI.Str;
+                if $canon.e.not || $stale {
+                    my $moved = try {
+                        $canon.unlink if $stale;
+                        $out.rename($canon);
+                        $canon;
+                    } // Nil;
+                    $final = $moved.defined && $moved.e ?? $moved !! $out;
+                }
+
+                try { lib-stamp($final).spurt: SHIM-ABI.Str ~ "\n" }
+                trim-cache($dir, $final);
+                return $final;
+            }
+
+            try { $out.unlink }
         }
+
+        # The directory was writable, so this was a compile error rather than
+        # an unwritable path: another directory will not help.
+        note "DB::DuckDB::VarcharShim: no working C compiler found; VARCHAR "
+          ~ "columns keep using the pure Raku decoder.  Set DB_DUCKDB_CC to "
+          ~ "pick one.";
+        last;
     }
 
-    note "DB::DuckDB::VarcharShim: no working C compiler found; VARCHAR "
-      ~ "columns keep using the pure Raku decoder.  Set DB_DUCKDB_CC to "
-      ~ "pick one.";
     IO::Path;
 }
 

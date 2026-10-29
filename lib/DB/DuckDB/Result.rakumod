@@ -50,12 +50,21 @@ sub probe-varchar-shim(--> Nil)
         # entry points.  shim-abi() says what it supports; when the probe is
         # absent entirely the library predates the ABI counter, so the join
         # path is off and only the offset-table unpacker is trusted.
-        my $abi = 1;
+        #
+        # Calling into the library is also the only way to know it loads:
+        # `require` succeeds even when the build failed or the .dll is
+        # missing, and the failure would otherwise surface much later, in the
+        # middle of a decode.  An ABI of 0 means "could not prove it loads",
+        # and then nothing from this module is used at all.
+        my $abi = 0;
         if $mod.WHO<&shim-abi>.defined {
-            $abi = (try { $mod.WHO<&shim-abi>() }) // 1;
+            $abi = (try { $mod.WHO<&shim-abi>() }) // 0;
+        }
+        elsif $mod.WHO<&string-layout>.defined {
+            $abi = (try { $mod.WHO<&string-layout>(); 1 }) // 0;
         }
         {
-            unpack   => $pick('&unpack-varchar'),
+            unpack   => ($abi >= 1 ?? $pick('&unpack-varchar') !! Nil),
             join     => ($abi >= 2 ?? $pick('&join-varchar') !! Nil),
             # ABI 4 renumbered the temporal kind codes (they start at 1 now,
             # because 0 is false in Raku); an ABI 3 library would read them

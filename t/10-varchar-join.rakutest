@@ -32,10 +32,13 @@ if $shim {
         'library ABI matches what the driver expects';
     ok $abi >= 2, 'ABI is at least 2, so the join path is trusted';
 
-    my $stamp = $*HOME.IO.add('.local/share/DB-DuckDB/libduckdb-varchar-shim.abi');
-    if %*ENV<DB_DUCKDB_SHIM_CACHE> {
-        $stamp = %*ENV<DB_DUCKDB_SHIM_CACHE>.IO.add('libduckdb-varchar-shim.abi');
-    }
+    my $lib-path = DB::DuckDB::VarcharShim::shim-lib();
+    # The stamp sits next to whichever library the driver actually resolved,
+    # which is not always the shared name: a build can land under a private
+    # name when another process holds the shared one.
+    my $stamp = $lib-path.chars
+        ?? $lib-path.IO.parent.add($lib-path.IO.basename ~ '.abi')
+        !! IO::Path;
     if %*ENV<DB_DUCKDB_VARCHAR_SHIM> {
         skip 'explicit shim supplied, no build stamp to check', 1;
     }
