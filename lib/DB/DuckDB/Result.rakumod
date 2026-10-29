@@ -1,4 +1,4 @@
-﻿use DB::Result;
+use DB::Result;
 use DB::DuckDB::Native;
 use DB::DuckDB::Decoder;
 use DB::DuckDB::ColumnView;
@@ -14,6 +14,7 @@ use nqp;
 my $varchar-unpacker;
 my $varchar-joiner;
 my $temporal-joiner;
+my $decimal-joiner;
 my Bool $varchar-probed = False;
 
 #| Load the shim module once and cache both entry points.
@@ -60,6 +61,8 @@ sub probe-varchar-shim(--> Nil)
             # because 0 is false in Raku); an ABI 3 library would read them
             # as a different type, so only 4 and later may drive this path.
             temporal => ($abi >= 4 ?? $pick('&join-temporal') !! Nil),
+            # ABI 5 added the DECIMAL renderer.
+            decimal  => ($abi >= 5 ?? $pick('&join-decimal') !! Nil),
         };
     }) // Nil;
     $varchar-unpacker = ($found.defined ?? $found<unpack> !! Nil) // Nil;
@@ -73,6 +76,14 @@ sub probe-varchar-shim(--> Nil)
     }
     else {
         $temporal-joiner = $found.defined ?? ($found<temporal> // Nil) !! Nil;
+    }
+
+    # Same switch for the DECIMAL renderer, which is the newest entry point.
+    if %*ENV<DB_DUCKDB_NO_DECIMAL_SHIM> {
+        $decimal-joiner = Nil;
+    }
+    else {
+        $decimal-joiner = $found.defined ?? ($found<decimal> // Nil) !! Nil;
     }
 }
 
@@ -94,6 +105,13 @@ sub temporal-joiner()
 {
     probe-varchar-shim();
     $temporal-joiner;
+}
+
+#| The C DECIMAL renderer, or Nil when the shim is unavailable.
+sub decimal-joiner()
+{
+    probe-varchar-shim();
+    $decimal-joiner;
 }
 
 # The DKD_TEMPORAL_* codes of resources/duckdb-varchar-shim.c.  Keeping the
@@ -371,26 +389,29 @@ my sub push-bools(@dst, $a, Pointer $validity, uint64 $size --> Nil)
 #| Render one DECIMAL from its unscaled integer, using fixed-point arithmetic
 #| instead of the generic text routine.  DuckDB prints a decimal with exactly
 #| its scale, trailing zeros included, and so does this.
-my sub decimal-fixed(Int $v, Int $scale, Int $div, Str $pad --> Str)
+#|
+#| `$trim-zero` covers the all-fraction widths: DECIMAL(9,9) prints .5 while
+#| DECIMAL(10,9) prints 0.5, and the caller passes width == scale.
+my sub decimal-fixed(Int $v, Int $scale, Int $div, Str $pad, Bool $trim-zero --> Str)
 {
     my Bool $neg = $v < 0;
     my Int $abs  = $neg ?? -$v !! $v;
-    my Str $ip   = ($abs div $div).Str;
-    return ($neg ?? '-' !! '') ~ $ip if $scale == 0;
+    my Int $ip   = $abs div $div;
+    return ($neg ?? '-' !! '') ~ $ip.Str if $scale == 0;
 
     my Str $fp = ($abs % $div).Str;
     $fp = $pad.substr(0, $scale - $fp.chars) ~ $fp if $fp.chars < $scale;
-    ($neg ?? '-' !! '') ~ $ip ~ '.' ~ $fp;
+    ($neg ?? '-' !! '') ~ ($trim-zero && $ip == 0 ?? '' !! $ip.Str) ~ '.' ~ $fp;
 }
 
 my sub push-decimals(@dst, $a, Pointer $validity, uint64 $size,
-                     Int $scale, Int $div, Str $pad --> Nil)
+                     Int $scale, Int $div, Str $pad, Bool $trim-zero --> Nil)
 {
     my uint64 $r = 0;
 
     unless $validity.defined {
         loop (; $r < $size; $r++) {
-            @dst.push: decimal-fixed($a[$r], $scale, $div, $pad);
+            @dst.push: decimal-fixed($a[$r], $scale, $div, $pad, $trim-zero);
         }
         return;
     }
@@ -403,7 +424,7 @@ my sub push-decimals(@dst, $a, Pointer $validity, uint64 $size,
         my uint64 $bit = 1;
         loop (; $r < $stop; $r++) {
             if $word +& $bit {
-                @dst.push: decimal-fixed($a[$r], $scale, $div, $pad);
+                @dst.push: decimal-fixed($a[$r], $scale, $div, $pad, $trim-zero);
             }
             else {
                 @dst.push: Any;
@@ -418,16 +439,18 @@ my sub push-decimals(@dst, $a, Pointer $validity, uint64 $size,
 #| those take the same fixed-point path; the rest build the 128-bit integer
 #| first, which is exact but slower.
 my sub push-decimals-huge(@dst, Pointer $data, Pointer $validity, uint64 $size,
-                          Int $scale, Int $div, Str $pad --> Nil)
+                          Int $scale, Int $div, Str $pad, Bool $trim-zero --> Nil)
 {
     my CArray[int64] $s = nativecast(CArray[int64], $data);
 
     my sub value-at(uint64 $i --> Int) {
         my int64 $lo = $s[$i * 2];
         my int64 $hi = $s[$i * 2 + 1];
-        # A high word of -1 is the sign extension of a negative int64, where
-        # the low word already holds the whole value.
-        return $lo.Int if $hi == -1;
+        # A high word of -1 with a negative low word is the sign extension of
+        # an int64, where the low word already holds the whole value.  With a
+        # positive low word the pair is a genuine 128 bit negative (say
+        # -10**19) and has to go through the wide formula below.
+        return $lo.Int if $hi == -1 && $lo < 0;
         # Otherwise the low word is an unsigned magnitude: values above the
         # int64 range (up to 2**64-1) are common for DECIMAL(19..20).
         my Int $magnitude = $lo < 0 ?? $lo + 18446744073709551616 !! $lo;
@@ -439,7 +462,7 @@ my sub push-decimals-huge(@dst, Pointer $data, Pointer $validity, uint64 $size,
 
     unless $validity.defined {
         loop (; $r < $size; $r++) {
-            @dst.push: decimal-fixed(value-at($r), $scale, $div, $pad);
+            @dst.push: decimal-fixed(value-at($r), $scale, $div, $pad, $trim-zero);
         }
         return;
     }
@@ -452,7 +475,60 @@ my sub push-decimals-huge(@dst, Pointer $data, Pointer $validity, uint64 $size,
         my uint64 $bit = 1;
         loop (; $r < $stop; $r++) {
             if $word +& $bit {
-                @dst.push: decimal-fixed(value-at($r), $scale, $div, $pad);
+                @dst.push: decimal-fixed(value-at($r), $scale, $div, $pad, $trim-zero);
+            }
+            else {
+                @dst.push: Any;
+            }
+            $bit = $bit +< 1 if $r + 1 < $stop;
+        }
+    }
+}
+
+#| Copy an ENUM's dictionary out of the logical type.  DuckDB hands out a
+#| freshly allocated string per entry, so each entry is decoded into a Str
+#| and freed straight away.  The dictionary is read once per chunk and holds
+#| tens of entries, which is nothing next to the rows it serves.
+my sub enum-dictionary($lt --> List)
+{
+    my uint32 $n = duckdb-enum-dictionary-size($lt);
+    my @dict;
+
+    loop (my uint32 $i = 0; $i < $n; $i++) {
+        my Pointer $p = duckdb-enum-dictionary-value($lt, $i);
+        if $p.defined {
+            @dict.push: nativecast(Str, $p);
+            duckdb-free($p);
+        }
+        else {
+            @dict.push: Str;
+        }
+    }
+
+    @dict.List;
+}
+
+#| Push one ENUM vector: read the key, look the text up.  Rows that share a
+#| key share one Str object, so unlike VARCHAR this path allocates nothing
+#| per value and hands the GC nothing to collect.
+my sub push-enums(@dst, $a, Pointer $validity, uint64 $size, @dict --> Nil)
+{
+    my uint64 $r = 0;
+
+    unless $validity.defined {
+        loop (; $r < $size; $r++) { @dst.push: @dict[$a[$r]] }
+        return;
+    }
+
+    my CArray[uint64] $mask = nativecast(CArray[uint64], $validity);
+    while $r < $size {
+        my uint64 $word = $mask[$r div 64];
+        my uint64 $stop = $r + 64;
+        $stop = $size if $stop > $size;
+        my uint64 $bit = 1;
+        loop (; $r < $stop; $r++) {
+            if $word +& $bit {
+                @dst.push: @dict[$a[$r]];
             }
             else {
                 @dst.push: Any;
@@ -834,6 +910,30 @@ class DB::DuckDB::Result does DB::Result
         elsif temporal-kind($tid) -> $kind {
             push-temporal(@dst, $data, $validity, $size, $kind);
         }
+        elsif $tid == DUCKDB_TYPE_ENUM && $lt.defined {
+            # An ENUM is a dictionary plus one integer key per row, so the
+            # column is a lookup rather than a render: read the keys, index
+            # the dictionary.  The keys are stored in the narrowest unsigned
+            # width that fits the dictionary, which is what internal_type says.
+            my int32 $internal = duckdb-enum-internal-type($lt);
+            my @dict = enum-dictionary($lt);
+
+            if $internal == DUCKDB_TYPE_UTINYINT {
+                push-enums(@dst, nativecast(CArray[uint8], $data),
+                           $validity, $size, @dict);
+            }
+            elsif $internal == DUCKDB_TYPE_USMALLINT {
+                push-enums(@dst, nativecast(CArray[uint16], $data),
+                           $validity, $size, @dict);
+            }
+            elsif $internal == DUCKDB_TYPE_UINTEGER {
+                push-enums(@dst, nativecast(CArray[uint32], $data),
+                           $validity, $size, @dict);
+            }
+            else {
+                return False;
+            }
+        }
         elsif $tid == DUCKDB_TYPE_DECIMAL && $lt.defined {
             # DECIMAL is stored as an unscaled integer plus a scale, so it can
             # be rendered with fixed point arithmetic: the scaling factor is
@@ -841,6 +941,31 @@ class DB::DuckDB::Result does DB::Result
             # rendering being asked for every single value.
             my Int $scale = duckdb-decimal-scale($lt);
             my int32 $internal = duckdb-decimal-internal-type($lt);
+            my Int $width = duckdb-decimal-width($lt);
+
+            # C renders the whole chunk in one pass when it can: digit loops
+            # are cheap there, while every Str built in Raku costs more than
+            # asking DuckDB to format the value in the first place.
+            my UInt $dec-kind = do given $internal {
+                when DUCKDB_TYPE_SMALLINT { 1 }
+                when DUCKDB_TYPE_INTEGER  { 2 }
+                when DUCKDB_TYPE_BIGINT   { 3 }
+                when DUCKDB_TYPE_HUGEINT  { 4 }
+                default                   { 0 }
+            };
+
+            if $dec-kind && $scale <= 38 {
+                with decimal-joiner() -> &join {
+                    # width == scale means the type has no integer digits at
+                    # all, and DuckDB prints those without a leading zero.
+                    my $joined = join($data, $validity, $size, $scale,
+                                      $dec-kind, $width == $scale);
+                    if $joined.defined {
+                        @dst.append: |$joined;
+                        return True;
+                    }
+                }
+            }
 
             # A scale above 9 leaves the "unscaled value fits comfortably in a
             # machine integer" assumption behind; those stay on the generic
@@ -849,22 +974,25 @@ class DB::DuckDB::Result does DB::Result
 
             my Int $div = 10 ** $scale;
             my Str $pad = '0' x $scale;
+            # width == scale means the type has no integer digits and DuckDB
+            # prints those without the leading zero.
+            my Bool $trim-zero = $width == $scale;
 
             if $internal == DUCKDB_TYPE_SMALLINT {
                 push-decimals(@dst, nativecast(CArray[int16], $data),
-                              $validity, $size, $scale, $div, $pad);
+                              $validity, $size, $scale, $div, $pad, $trim-zero);
             }
             elsif $internal == DUCKDB_TYPE_INTEGER {
                 push-decimals(@dst, nativecast(CArray[int32], $data),
-                              $validity, $size, $scale, $div, $pad);
+                              $validity, $size, $scale, $div, $pad, $trim-zero);
             }
             elsif $internal == DUCKDB_TYPE_BIGINT {
                 push-decimals(@dst, nativecast(CArray[int64], $data),
-                              $validity, $size, $scale, $div, $pad);
+                              $validity, $size, $scale, $div, $pad, $trim-zero);
             }
             elsif $internal == DUCKDB_TYPE_HUGEINT {
                 push-decimals-huge(@dst, $data, $validity, $size,
-                                   $scale, $div, $pad);
+                                   $scale, $div, $pad, $trim-zero);
             }
             else {
                 return False;

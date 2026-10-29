@@ -15,6 +15,41 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.7.0 - 2026-10-29
+
+### Changed
+
+* **`DECIMAL` is now rendered in C from its unscaled integer.** The Raku fixed point renderer
+  cost 1.71 µs per value on its own -- more than DuckDB spends formatting the value *and*
+  reading the column -- so the digit loop moved into `dkd_decimal_join`, covering the int16,
+  int32, int64 and 128 bit widths.  Measured on 1M rows: `DECIMAL(9,2)` 2.45 → 1.23,
+  `DECIMAL(18,4)` 3.52 → 1.24, `DECIMAL(38,10)` 9.42 → 1.48 µs/value, against 1.24–1.42 for
+  DuckDB's own `::VARCHAR` cast.  Values and text are unchanged.
+* **`ENUM` is decoded as a dictionary lookup instead of a per-value render.** The keys are read
+  with the width `duckdb_enum_internal_type` reports (UTINYINT, USMALLINT or UINTEGER) and the
+  text comes from the type's dictionary, read once per chunk.  2.71 → 0.61 µs/value on 1M rows,
+  and rows sharing a label share one `Str`, so nothing is allocated per value.
+
+### Added
+
+* `dkd_decimal_join` in `duckdb-varchar-shim.c` (shim ABI 5), with 128 bit support behind
+  `__SIZEOF_INT128__`; on a compiler without a native 128 bit integer the wide types keep the
+  Raku renderer.  `DB_DUCKDB_NO_DECIMAL_SHIM=1` forces that fallback.
+* `t/13-decimal-enum.rakutest` and `t/decimal-enum-digest.raku`, pinning nine decimal widths and
+  scales, the 128 bit extremes, NULLs, the 400 entry dictionary (USMALLINT keys), the lazy view
+  path, and three decode paths against DuckDB's own `::VARCHAR`.
+
+### Fixed
+
+* **`DECIMAL(19..38)` lost negative values below -2**63.** `push-decimals-huge` treated a high
+  word of `-1` as the sign extension of an int64 and returned the low word as-is, so a value
+  such as -10000000000000000000 came back as 8446744073709551616.  The sign extension only
+  applies when the low word is also negative; anything else now goes through the full 128 bit
+  reconstruction.
+* **All-fraction widths printed a leading zero.** `DECIMAL(9,9)` renders as `.5` in DuckDB, not
+  `0.5`; the Raku renderer now matches, and the C renderer takes a flag derived from
+  `width == scale`.
+
 ## 0.6.9 - 2026-10-29
 
 ### Changed

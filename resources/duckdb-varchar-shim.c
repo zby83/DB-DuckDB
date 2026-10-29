@@ -212,8 +212,9 @@ typedef union {
 /* Bumped whenever an entry point is added or its contract changes, so a
  * driver that finds an older .dll in the cache can stop trusting it instead
  * of dying on a missing symbol.  Version 2 added dkd_varchar_join(),
- * version 3 added dkd_temporal_join(). */
-#define DKD_SHIM_ABI 4
+ * version 4 added dkd_temporal_join(), version 5 added dkd_decimal_join()
+ * (and renumbered the temporal kinds to start at 1). */
+#define DKD_SHIM_ABI 5
 
 DKD_EXPORT uint32_t dkd_shim_abi(void)
 {
@@ -645,6 +646,198 @@ DKD_EXPORT uint64_t dkd_temporal_join(const void *data,
         default: /* DKD_TEMPORAL_TIME_NS */
             end = dkd_put_time(tmp, v64[i], 1000000000, 9);
             break;
+        }
+
+        len = (uint64_t)(end - tmp);
+        if (out && total + len <= cap && len <= sizeof tmp) {
+            memcpy(out + total, tmp, (size_t)len);
+        }
+        total += len;
+    }
+    return total;
+}
+
+/* ----------------------------------------------------------------------
+ * DECIMAL: join the text form of `n` unscaled integers.
+ *
+ * A DECIMAL is an integer plus a scale, and DuckDB prints it with exactly
+ * `scale` decimal digits -- trailing zeros included (1.5000, not 1.5).  Doing
+ * that here costs one division and one digit loop per value, which is cheaper
+ * than asking DuckDB to format the value and then paying for the resulting
+ * Str on the Raku side.
+ *
+ * 128 bit values are not handled: the Raku side keeps its own path for them.
+ * ---------------------------------------------------------------------- */
+
+#define DKD_DEC_INT16 1u
+#define DKD_DEC_INT32 2u
+#define DKD_DEC_INT64 3u
+#define DKD_DEC_HUGE  4u
+
+static const int64_t dkd_pow10[] = {
+    1LL, 10LL, 100LL, 1000LL, 10000LL, 100000LL, 1000000LL, 10000000LL,
+    100000000LL, 1000000000LL, 10000000000LL, 100000000000LL,
+    1000000000000LL, 10000000000000LL, 100000000000000LL,
+    1000000000000000LL, 10000000000000000LL, 100000000000000000LL,
+    1000000000000000000LL
+};
+
+/* Decimal text for one unscaled value: optional '-', the integer digits, and
+ * exactly `scale` fractional digits.
+ *
+ * `trim_zero` drops the integer part when it is 0, which is what DuckDB does
+ * for the all-fraction widths (DECIMAL(9,9) prints .5, DECIMAL(10,9) prints
+ * 0.5).  The caller sets it from width == scale. */
+static char *dkd_put_decimal(char *p, int64_t v, int scale, int trim_zero)
+{
+    uint64_t mag;
+    uint64_t div;
+
+    if (scale < 0) scale = 0;
+    if (scale > 18) scale = 18;
+    div = (uint64_t)dkd_pow10[scale];
+
+    if (v < 0) {
+        *p++ = '-';
+        mag = (uint64_t)(-(v + 1)) + 1u;   /* survives INT64_MIN */
+    }
+    else {
+        mag = (uint64_t)v;
+    }
+
+    p = (trim_zero && scale > 0 && mag < div)
+        ? p
+        : dkd_put_uint(p, mag / div, 1);
+    if (scale > 0) {
+        uint64_t frac = mag % div;
+        char fb[20];
+        int i;
+        for (i = scale - 1; i >= 0; i--) {
+            fb[i] = (char)('0' + (int)(frac % 10));
+            frac /= 10;
+        }
+        *p++ = '.';
+        memcpy(p, fb, (size_t)scale);
+        p += scale;
+    }
+    return p;
+}
+
+/* DECIMAL(19..38) keeps its unscaled value in a 128 bit slot.  MSVC has no
+ * native 128 bit integer, so that branch only exists on compilers that do
+ * (gcc/clang define __SIZEOF_INT128__); elsewhere dkd_decimal_join() refuses
+ * the wide type and the Raku side keeps its own decoder. */
+#if defined(__SIZEOF_INT128__)
+#define DKD_HAS_I128 1
+typedef __int128 dkd_i128;
+typedef unsigned __int128 dkd_u128;
+
+static char *dkd_put_u128(char *p, dkd_u128 v, int width)
+{
+    char tmp[48];
+    int n = 0;
+    do { tmp[n++] = (char)('0' + (int)(v % 10)); v /= 10; } while (v);
+    while (n < width) tmp[n++] = '0';
+    while (n) *p++ = tmp[--n];
+    return p;
+}
+
+static char *dkd_put_decimal_huge(char *p, dkd_i128 v, int scale, int trim_zero)
+{
+    dkd_u128 mag;
+    dkd_u128 div = 1;
+    int i;
+
+    if (scale < 0) scale = 0;
+    for (i = 0; i < scale; i++) div *= 10;
+
+    if (v < 0) {
+        *p++ = '-';
+        mag = (dkd_u128)(-(v + 1)) + 1;    /* survives INT128_MIN */
+    }
+    else {
+        mag = (dkd_u128)v;
+    }
+
+    p = (trim_zero && scale > 0 && mag < div)
+        ? p
+        : dkd_put_u128(p, mag / div, 1);
+    if (scale > 0) {
+        dkd_u128 frac = mag % div;
+        char fb[40];
+        for (i = scale - 1; i >= 0; i--) {
+            fb[i] = (char)('0' + (int)(frac % 10));
+            frac /= 10;
+        }
+        *p++ = '.';
+        memcpy(p, fb, (size_t)scale);
+        p += scale;
+    }
+    return p;
+}
+#endif
+
+/* Join `n` rendered DECIMAL values, same contract as dkd_temporal_join():
+ * pass out = NULL (or a short `cap`) to size, call again to fill. */
+DKD_EXPORT uint64_t dkd_decimal_join(const void *data,
+                                     const uint64_t *validity,
+                                     uint64_t n,
+                                     char *out, uint64_t cap,
+                                     uint32_t scale, uint32_t internal_type,
+                                     uint32_t flags, uint8_t sep,
+                                     uint8_t nullmark)
+{
+    const int16_t *v16 = (const int16_t *)data;
+    const int32_t *v32 = (const int32_t *)data;
+    const int64_t *v64 = (const int64_t *)data;
+    int trim_zero = (int)(flags & 1u);
+    uint64_t total = 0;
+    uint64_t i;
+
+    if (n == 0) return 0;
+    if (!data) return DKD_NOT_FLAT;
+    if (internal_type < DKD_DEC_INT16 || internal_type > DKD_DEC_HUGE)
+        return DKD_NOT_FLAT;
+    if (internal_type != DKD_DEC_HUGE && scale > 18) return DKD_NOT_FLAT;
+    if (scale > 38) return DKD_NOT_FLAT;
+
+    for (i = 0; i < n; i++) {
+        char tmp[48];
+        char *end;
+        uint64_t len;
+        int64_t v;
+        int is_null = validity ? !((validity[i >> 6] >> (i & 63)) & 1) : 0;
+
+        if (i) {
+            if (out && total < cap) out[total] = (char)sep;
+            total += 1;
+        }
+
+        if (is_null) {
+            if (out && total < cap) out[total] = (char)nullmark;
+            total += 1;
+            continue;
+        }
+
+        if (internal_type == DKD_DEC_HUGE) {
+#if defined(DKD_HAS_I128)
+            /* duckdb_hugeint is {uint64_t lower; int64_t upper;}, which is
+             * exactly the two's complement 128 bit value on a little endian
+             * target, so the pair can be read as one. */
+            dkd_i128 h = ((dkd_i128)v64[i * 2 + 1] << 64)
+                       | (dkd_u128)(uint64_t)v64[i * 2];
+            end = dkd_put_decimal_huge(tmp, h, (int)scale, trim_zero);
+#else
+            return DKD_NOT_FLAT;
+#endif
+        }
+        else {
+            switch (internal_type) {
+            case DKD_DEC_INT16: v = (int64_t)v16[i]; break;
+            case DKD_DEC_INT32: v = (int64_t)v32[i]; break;
+            default:            v = v64[i];          break;
+            }
+            end = dkd_put_decimal(tmp, v, (int)scale, trim_zero);
         }
 
         len = (uint64_t)(end - tmp);

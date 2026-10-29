@@ -1,0 +1,204 @@
+use Test;
+use DB::DuckDB;
+use DB::DuckDB::VarcharShim;
+
+# Tests for the DECIMAL and ENUM decode paths.
+#
+# Both used to be slow for a silly reason: DECIMAL rendered its unscaled
+# integer in Raku one value at a time (more expensive than letting DuckDB
+# format it), ENUM fell through to the per-value decoder even though a key
+# plus a dictionary is the cheapest possible column.  DECIMAL now renders in
+# C, ENUM is a dictionary lookup.  Both must still match DuckDB's own
+# ::VARCHAR text byte for byte, including the ugly corners: DECIMAL prints
+# exactly `scale` digits, and the all-fraction widths (DECIMAL(9,9)) drop the
+# leading zero.
+
+my $db = DB::DuckDB.new;
+
+my $shim = shim-active();
+
+# ---------------------------------------------------------------- ABI probe
+if $shim {
+    my $mod = try { require ::('DB::DuckDB::VarcharShim::Native') };
+    ok $mod.WHO<&join-decimal>.defined, 'join-decimal entry point is present';
+
+    my $abi = $mod.WHO<&shim-abi>.defined ?? $mod.WHO<&shim-abi>() !! 0;
+    ok $abi >= 5, 'ABI is at least 5, so the DECIMAL renderer is trusted';
+}
+else {
+    skip 'no C compiler available, DECIMAL shim build skipped', 2;
+}
+
+# ------------------------------------------------------------------ DECIMAL
+# Widths that cover every internal type: int16, int32, int64 and the 128 bit
+# slot; scales 0, 2, 4, 8, 9, 10; and the all-fraction case where width == 9
+# and DuckDB prints ".5" instead of "0.5".
+my @specs = <
+    DECIMAL(4,0) DECIMAL(9,2) DECIMAL(18,4) DECIMAL(18,8)
+    DECIMAL(18,0) DECIMAL(38,10) DECIMAL(38,0) DECIMAL(28,9) DECIMAL(9,9)
+>;
+
+$db.execute('create table d (id integer, v varchar)');
+for @specs.kv -> $i, $spec {
+    $db.execute("alter table d add column c$i $spec");
+}
+
+$db.execute(q:to/SQL/);
+    insert into d (id) select i from range(0, 1000) r(i)
+    SQL
+
+for @specs.kv -> $i, $spec {
+    # Values with a fractional part, negatives, zero, NULLs, and for the wide
+    # types a value whose upper word is non-zero.  DECIMAL(9,9) has no integer
+    # digit at all, so it needs its own value range.
+    if $spec eq 'DECIMAL(9,9)' {
+        $db.execute(qq:to/SQL/);
+            update d set c$i = case
+                when id % 41 = 0 then NULL
+                when id % 7  = 0 then CAST('-0.123456789' AS DECIMAL(9,9))
+                when id % 5  = 0 then CAST('0' AS DECIMAL(9,9))
+                else CAST((id % 900) / 1000.0 AS DECIMAL(9,9))
+            end
+            SQL
+        next;
+    }
+
+    $db.execute(qq:to/SQL/);
+        update d set c$i = case
+            when id % 41 = 0 then NULL
+            when id % 7  = 0 then CAST('-1' AS $spec)
+            when id % 5  = 0 then CAST('0' AS $spec)
+            else CAST((id % 900) - 450 AS $spec) + CAST('0.1234' AS $spec)
+        end
+        SQL
+}
+
+my $bad = 0;
+for @specs.kv -> $i, $spec {
+    my @got  = $db.query("select c$i from d order by id").column(0);
+    my @want = $db.query("select c{$i}::VARCHAR from d order by id").column(0);
+    for ^@got.elems -> $r {
+        my $g = @got[$r];
+        my $w = @want[$r];
+        $bad++ unless (defined($g) && $g eq $w) || (!defined($g) && !defined($w));
+    }
+}
+is $bad, 0, "all { 1000 * @specs.elems } decimal values match DuckDB's rendering";
+
+# The four corners of the 128 bit slot, where a 64 bit renderer would break.
+my @wide-want = (
+    '99999999999999999999999999999999999999',
+    '-99999999999999999999999999999999999999',
+    '10000000000000000000',
+    '-10000000000000000000',
+);
+my @wide-got;
+for @wide-want -> $v {
+    @wide-got.push: $db.query("select CAST('$v' AS DECIMAL(38,0))").column(0)[0];
+}
+is-deeply @wide-got.List, @wide-want.List, 'DECIMAL(38) keeps every digit, including the 128 bit range';
+
+# All-fraction widths: DuckDB prints .5, not 0.5, and -0.5 as -.5.
+my @frac-got = $db.query("select CAST(0.5 AS DECIMAL(9,9))").column(0)[0],
+               $db.query("select CAST(-0.5 AS DECIMAL(9,9))").column(0)[0],
+               $db.query("select CAST(0.5 AS DECIMAL(10,9))").column(0)[0];
+is-deeply @frac-got.List,
+    ('.500000000', '-.500000000', '0.500000000').List,
+    'width == scale drops the integer part, width > scale keeps a leading zero';
+
+# NULLs stay Any, and a fully NULL column keeps its width.
+$db.execute('create table dn (v decimal(18,4))');
+$db.execute('insert into dn select NULL from range(0, 50)');
+my @dn = $db.query('select v from dn').column(0);
+is @dn.elems, 50, 'all-NULL decimal column keeps its width';
+ok @dn.grep(*.defined).elems == 0, 'all-NULL decimal column yields no values';
+
+# --------------------------------------------------------------------- ENUM
+$db.execute(q:to/SQL/);
+    create type mood as enum ('alpha','bravo','charlie','delta','echo','foxtrot',
+                              'golf','hotel','india','juliet','kilo','lima',
+                              'mike','november','oscar','papa','quebec','romeo',
+                              'sierra','tango')
+    SQL
+$db.execute(q:to/SQL/);
+    create table e as select
+        i as id,
+        (['alpha','bravo','charlie','delta','echo','foxtrot','golf','hotel',
+          'india','juliet','kilo','lima','mike','november','oscar','papa',
+          'quebec','romeo','sierra','tango'])[(i % 20) + 1]::mood as m,
+        case when i % 23 = 0 then NULL else
+            (['alpha','bravo','charlie','delta','echo','foxtrot','golf','hotel',
+              'india','juliet','kilo','lima','mike','november','oscar','papa',
+              'quebec','romeo','sierra','tango'])[(i % 20) + 1]::mood end as mn
+      from range(0, 5000) r(i)
+    SQL
+
+my @em  = $db.query('select m from e order by id').column(0);
+my @emw = $db.query('select m::VARCHAR from e order by id').column(0);
+is-deeply @em.List, @emw.List, 'enum column matches DuckDB rendering';
+is @em.elems, 5000, 'enum column keeps every row';
+
+my @emn = $db.query('select mn from e order by id').column(0);
+ok @emn.grep(*.defined).elems == 5000 - (5000 / 23).ceiling,
+    'enum NULLs map to Any and every other row has a value';
+
+# Rows sharing a key within one chunk: the dictionary hands back the same Str
+# for every row with that key, which is why this path allocates nothing per
+# value.  Compared by value here rather than by object identity, because the
+# chunk boundary may put two rows of the same key in different Str objects.
+is @em[0], @em[20], 'rows sharing a key decode to the same text';
+
+# A dictionary over 255 entries moves the keys into USMALLINT.
+my @wide-vals = (1 .. 400).map: { "w$_" };
+$db.execute("create type w as enum (" ~ @wide-vals.map({ "'$_'" }).join(',') ~ ")");
+$db.execute("create table ew (x w)");
+$db.execute("insert into ew select ([" ~ @wide-vals.map({ "'$_'" }).join(',')
+    ~ "])[(i % 400) + 1]::w from range(0, 3000) r(i)");
+my @ew  = $db.query('select x from ew').column(0);
+my @eww = $db.query('select x::VARCHAR from ew').column(0);
+is-deeply @ew.List, @eww.List, 'a 400 entry dictionary (USMALLINT keys) still matches';
+is-deeply @ew[399], 'w400', 'the last dictionary entry resolves';
+
+# ------------------------------------------------------ row / hashes shapes
+my $rows = $db.query('select m, v from (select m, 42 as v from e limit 1)').hashes;
+is $rows[0]<m>, 'alpha', 'hashes() carries enum text';
+
+# ------------------------------------------------------- the digest paths
+if $shim {
+    my $exe    = $*EXECUTABLE.absolute;
+    my $script = $?FILE.IO.parent.add('decimal-enum-digest.raku').absolute;
+
+    sub run-digest(*%env --> Str) {
+        my %e = %*ENV;
+        %e{$_}:delete for %env.keys;
+        %e{$_} = %env{$_} for %env.keys;
+        my $proc = run($exe, '-Ilib', $script, :out, :err, :env(%e));
+        my $out  = $proc.out.slurp(:close);
+        my $err  = $proc.err.slurp(:close);
+        is $proc.exitcode, 0, "digest script exits cleanly ({ %env.raku })" or diag $err;
+        $out;
+    }
+
+    my $shimmed = run-digest();
+    my $raku    = run-digest(DB_DUCKDB_NO_DECIMAL_SHIM => '1');
+    my $pure    = run-digest(DB_DUCKDB_NO_DECIMAL_SHIM => '1', DB_DUCKDB_NO_VARCHAR_SHIM => '1');
+
+    ok $shimmed.chars > 0, 'digest is not empty';
+    is $shimmed, $raku, 'C decimal renderer agrees with the Raku fixed point path';
+    is $shimmed, $pure, 'C decimal renderer agrees with a run that has no shim at all';
+    ok $shimmed.contains('mismatched=0'), 'digest reports no mismatch against DuckDB';
+}
+else {
+    skip 'no C compiler available, cross path comparison skipped', 5;
+}
+
+# ------------------------------------------------------------ lazy view path
+my @dcol = $db.query('select c2 from d order by id').column(0);
+my $view = $db.query('select c2 from d order by id').column-view(0);
+is-deeply $view.to-list.List, @dcol.List, 'decimal column view matches the eager decode';
+is-deeply $view.at(1), @dcol[1], 'decimal view at() agrees';
+
+my $eview = $db.query('select m from e order by id').column-view(0);
+is-deeply $eview.to-list.List, @em.List, 'enum column view matches the eager decode';
+
+done-testing;

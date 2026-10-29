@@ -433,8 +433,10 @@ The shim build variables (`DB_DUCKDB_VARCHAR_SHIM`, `DB_DUCKDB_SHIM_CACHE`,
 | `NULL` (any type) | `Any` (undefined) |
 | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMP_S/_MS/_NS`, `TIME_NS` | `Str` in DuckDB's ISO format, rendered from the integer payload (byte identical to `CAST(x AS VARCHAR)`) |
 | `TIME_TZ`, `TIMESTAMP_TZ`, `TIMESTAMP_TZ_NS` | `Str` in DuckDB's own ISO rendering (session time zone honoured) |
-| `DECIMAL`, `HUGEINT` / `UHUGEINT` | `Str`, exact and lossless |
-| `BLOB`, `UUID`, `ENUM`, `INTERVAL`, `LIST`, `STRUCT`, `MAP`, `UNION`, `BIT`, `BIGNUM`, `ARRAY` | `Str` in DuckDB's textual rendering |
+| `DECIMAL` | `Str`, exact and lossless, rendered from the unscaled integer |
+| `ENUM` | `Str`, looked up in the type's dictionary (one `Str` per label) |
+| `HUGEINT` / `UHUGEINT` | `Str`, exact and lossless |
+| `BLOB`, `UUID`, `INTERVAL`, `LIST`, `STRUCT`, `MAP`, `UNION`, `BIT`, `BIGNUM`, `ARRAY` | `Str` in DuckDB's textual rendering |
 | `SQLNULL` type | `Any` |
 
 Raku → DuckDB (bind): `Bool` → `BOOLEAN`, `Int` → `BIGINT`, `Num` / `Rat` / `FatRat` → `DOUBLE`,
@@ -499,6 +501,20 @@ convenience here — convert at the call site when you need it.
   pre-epoch dates, `24:00:00`, and fractional seconds with trailing zeros removed.
   `TIME_TZ` / `TIMESTAMP_TZ` / `TIMESTAMP_TZ_NS` stay on DuckDB's own rendering because their
   text carries the session zone. Set `DB_DUCKDB_NO_TEMPORAL_SHIM=1` to force the Raku renderer.
+* **DECIMAL is rendered from its unscaled integer, in C.** A `DECIMAL` is an integer plus a
+  scale, and DuckDB prints exactly `scale` digits, trailing zeros included. Doing that in Raku
+  turned out to cost more per value than asking DuckDB to format it (1.71 µs just for the
+  formatting), so `dkd_decimal_join` does the digit loop instead, for the 64 bit and the 128 bit
+  widths alike (the latter behind `__SIZEOF_INT128__`; without it the Raku path stays). On 1M
+  rows: `DECIMAL(9,2)` 2.45 → 1.23, `DECIMAL(18,4)` 3.52 → 1.24, `DECIMAL(38,10)` 9.42 → 1.48
+  µs/value, against 1.24–1.42 for `CAST(x AS VARCHAR)`. One quirk is reproduced on purpose: the
+  all-fraction widths print without an integer digit (`DECIMAL(9,9)` → `.5`), where
+  `DECIMAL(10,9)` → `0.5`. Set `DB_DUCKDB_NO_DECIMAL_SHIM=1` to force the Raku renderer.
+* **ENUM is a dictionary lookup, not a render.** The keys are read as the narrowest unsigned
+  integer that fits the dictionary (`duckdb_enum_internal_type` says which) and the text comes
+  from `duckdb_enum_dictionary_value`, read once per chunk. 2.71 → 0.61 µs/value on 1M rows,
+  which is faster than the VARCHAR channel because rows sharing a label share one `Str` and
+  nothing is allocated per value.
 * **Works on Windows without an import library**: the DLL is loaded at runtime, so the MSVC
   `.lib` that ships with the C API is not needed.
 
@@ -521,6 +537,8 @@ raku -Ilib t/10-varchar-join.rakutest   # the join-buffer VARCHAR decoder and it
 raku -Ilib t/11-arrow.rakutest          # Arrow C data interface views, nested types, release
 raku -Ilib t/12-temporal.rakutest       # date/time/timestamp rendering vs DuckDB's own cast,
                                         # pre-epoch and extreme values, NULLs, lazy views
+raku -Ilib t/13-decimal-enum.rakutest   # decimal widths 4..38 incl. the 128 bit slot and the
+                                        # all-fraction quirk; enum dictionaries and NULLs
 ```
 
 No `prove` harness is required -- each file is a standalone `Test` script.

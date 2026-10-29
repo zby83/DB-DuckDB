@@ -497,9 +497,68 @@ DATE / TIMESTAMP(_S/_MS/_NS) / TIME(_NS) 的底层载荷分别是 int32 天数�
 
 #### D. 对剩余清单的影响
 
-时间通道已落地。DECIMAL 与 ENUM 仍走文本（DECIMAL 载荷是 int + scale，ENUM 是字典 + smallint 索引），
-按同一套路可以复用 `push-temporal` 的分帧结构；收益预计小于时间列（DECIMAL 的文本较短、
-ENUM 需要先取字典），建议在 Parquet 直读写之前先各做一次小样本实测再决定。
+时间通道已落地。DECIMAL 与 ENUM 见 7.9（已做完）。
+
+### 7.9 DECIMAL 与 ENUM（0.7.0，2026-10-29）
+
+7.8 之后剩下的两项。先各测一次再动手；测出来的结论和预期不一样。
+
+#### A. 实测（1M 行，`tools/perf/probe-dec-enum.raku`，best-of 3）
+
+改前：
+
+| 场景 | 现状 µs/值 | `::VARCHAR` 参照 | 裸读载荷 |
+|---|---:|---:|---:|
+| DECIMAL(9,2)（int32 定点） | 2.45 | 1.39 | ~1.0 |
+| DECIMAL(18,4)（int64 定点） | 3.52 | 1.19 | 1.05 |
+| DECIMAL(38,10)（scale>9 → 通用解码） | 8.26 | 1.35 | — |
+| ENUM（通用逐值 decoder） | 2.71 | 1.30 | 1.34（`enum_code`） |
+
+两个反直觉点：
+
+1. **DECIMAL 的 Raku 定点路径比 DuckDB 自己格式化还慢 3×。** 纯 Raku 侧单值格式化就要
+   1.71 µs，比"DuckDB 格式化 + 读整列"（1.19）还贵——在 Raku 里逐值拼十进制文本注定赢不了。
+2. **DECIMAL(38,10) 的 8.26 不是定点路径。** `scale > 9` 会 `return False` 落到通用逐值
+   decoder，hugeint 定点路径（`push-decimals-huge`）在这一档根本没被用到。
+
+#### B. 做法
+
+- ENUM：读 `duckdb_enum_internal_type` 决定键宽（UTINYINT/USMALLINT/UINTEGER），
+  `duckdb_enum_dictionary_size/value` 取字典（每 chunk 一次，取完 `duckdb_free`），
+  整列变成一次查表。同一 chunk 内同键复用同一个 Str，零分配。
+- DECIMAL：`dkd_decimal_join`（ABI 5）在 C 里做数字循环，覆盖 int16/int32/int64，
+  128 位走 `__int128`（`__SIZEOF_INT128__` 才有，MSVC 下该档回落 Raku）。
+  标度上限从 9 放宽到 38，`scale <= 9` 的旧限制只留给回退路径。
+
+#### C. 两个复现出来的坑
+
+1. **全小数位宽要省掉前导 0。** `DECIMAL(9,9)` 打印 `.5`，而 `DECIMAL(10,9)` 打印 `0.5`；
+   判据是 `width == scale`。这条 DuckDB 没写进文档，是拿 `::VARCHAR` 逐类型比出来的，
+   C 与 Raku 两条路都要有。
+2. **hugeint 负数低位为正时算错**（既有 bug，本次修）：`push-decimals-huge` 把高字为 `-1`
+   一律当作 int64 的符号扩展，直接返回低位；对 -10^19 这类值低位是正数，结果就成了
+   8446744073709551616。高字 `-1` 只在低位也为负时才是符号扩展。
+
+#### D. 结果（1M 行，单进程单模式）
+
+| 场景 | 改前 | 改后 | 参照 `::VARCHAR` |
+|---|---:|---:|---:|
+| DECIMAL(9,2) | 2.45 | 1.23 | 1.27 |
+| DECIMAL(18,4) | 3.52 | 1.24 | 1.24 |
+| DECIMAL(38,10) | 9.42 | 1.48 | 1.42 |
+| ENUM | 2.71 | **0.61** | 1.12 |
+| 四列 `.arrays` | 18.3–22 | **8.28** | — |
+
+DECIMAL 三条都打平了 DuckDB 自己的渲染（1.2–1.5），比改前快 2–6×；ENUM 反而比 VARCHAR 通道
+还快一倍，因为它不做任何分配。四列 `.arrays` 整体 2.2×。
+
+验证：`t/13-decimal-enum.rakutest` 24 项断言（9 种宽度/标度 × 含 NULL、128 位四角、
+全小数位宽、400 项字典、惰性视图、三条解码路径 digest 全等）；13 个测试文件全绿。
+
+#### E. 剩余
+
+时间、DECIMAL、ENUM 三条原生通道已闭环。清单里只剩 Parquet 直读写与"VARCHAR 批量造 Str"，
+前者是端到端最大项，后者按 7.6 的判定条件（< 0.4 µs/值才做）仍未达标。
 
 ---
 
@@ -518,6 +577,9 @@ powershell -File tools/perf/probe-views-rss.ps1 -Rows 200000 -Rounds 200
 # 时间列解码（单进程单模式，两次分别跑）
 raku -Ilib tools/perf/bench-temporal.raku 1000000
 $env:DB_DUCKDB_NO_TEMPORAL_SHIM='1'; raku -Ilib tools/perf/bench-temporal.raku 1000000
+
+# DECIMAL / ENUM 探针（单进程单模式）
+raku -Ilib tools/perf/probe-dec-enum.raku 1000000
 ```
 
 > 早期一次性探针（`probe3/6/7` 等）已随调试残留清理，基线数据见上文表格。

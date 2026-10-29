@@ -49,7 +49,7 @@ sub shim-target(--> IO::Path)
 #| ABI of the entry points this driver expects.  Bumped together with
 #| DKD_SHIM_ABI in the C file; a cached library built from an older source is
 #| rebuilt instead of being loaded and then failing on a missing symbol.
-our constant SHIM-ABI = 4;
+our constant SHIM-ABI = 5;
 
 #| Stamp recording which ABI the cached library was built for.  It exists
 #| because the mtime comparison below cannot be trusted: this Rakudo returns

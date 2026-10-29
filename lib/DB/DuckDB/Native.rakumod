@@ -554,6 +554,11 @@ sub duckdb-enum-dictionary-size(DuckDB-Logical-Type $type --> uint32)
 sub duckdb-enum-dictionary-value(DuckDB-Logical-Type $type, uint64 $index --> Pointer)
     is native(&duckdb-lib) is symbol('duckdb_enum_dictionary_value') is export { }
 
+#| The integer width the enum keys are stored in: UTINYINT, USMALLINT or
+#| UINTEGER.  Needed to read the key vector with the right element size.
+sub duckdb-enum-internal-type(DuckDB-Logical-Type $type --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_enum_internal_type') is export { }
+
 sub duckdb-union-type-member-count(DuckDB-Logical-Type $type --> uint64)
     is native(&duckdb-lib) is symbol('duckdb_union_type_member_count') is export { }
 

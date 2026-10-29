@@ -45,6 +45,12 @@ sub dkd-temporal-join(Pointer $data, Pointer $validity, uint64 $n,
                       uint32 $kind, uint8 $sep, uint8 $nullmark --> uint64)
     is native(&shim-library) is symbol('dkd_temporal_join') { * }
 
+sub dkd-decimal-join(Pointer $data, Pointer $validity, uint64 $n,
+                     Pointer $out, uint64 $cap,
+                     uint32 $scale, uint32 $internal-type, uint32 $flags,
+                     uint8 $sep, uint8 $nullmark --> uint64)
+    is native(&shim-library) is symbol('dkd_decimal_join') { * }
+
 sub dkd-shim-abi(--> uint32)
     is native(&shim-library) is symbol('dkd_shim_abi') { * }
 
@@ -176,6 +182,54 @@ our sub join-temporal(Pointer $data, Pointer $validity, uint64 $n,
 
     # Str.split drops trailing empty strings; no rendered value is empty, so
     # this only ever corrects a column the C side could not fill completely.
+    my uint64 $got = @out.elems;
+    while $got < $n { @out.push: ''; $got++ }
+
+    if $flat.index($nul).defined {
+        my uint64 $i = 0;
+        while $i < $n {
+            my $v = @out[$i];
+            @out[$i] = Any if $v.chars == 1 && $v.ord == JOIN-NULL;
+            $i++;
+        }
+    }
+
+    @out.List;
+}
+
+#| Join `$n` DECIMAL values into one buffer and hand back a List of Str
+#| (Any for NULL), in row order.
+#|
+#| `$internal-type` selects the element width of the raw vector (1 = int16,
+#| 2 = int32, 3 = int64, 4 = the 128 bit slot, the DKD_DEC_* codes) and
+#| `$scale` is the number of decimal digits DuckDB prints.
+#|
+#| `$trim-zero` mirrors DuckDB's quirk for the all-fraction widths: a
+#| DECIMAL(9,9) prints `.5`, where DECIMAL(10,9) prints `0.5`.  The caller
+#| sets it from `width == scale`.
+our sub join-decimal(Pointer $data, Pointer $validity, uint64 $n,
+                     UInt $scale, UInt $internal-type, Bool $trim-zero = False --> Mu)
+{
+    return () if $n == 0;
+
+    my uint32 $flags = $trim-zero ?? 1 !! 0;
+
+    my uint64 $total = dkd-decimal-join($data, $validity, $n, Pointer, 0,
+        $scale, $internal-type, $flags, JOIN-SEP, JOIN-NULL);
+    return Nil if $total >= SEP-CONFLICT;
+
+    my Buf $buf = Buf.allocate($total || 1);
+    my uint64 $written = dkd-decimal-join($data, $validity, $n,
+        nativecast(Pointer, $buf), $total,
+        $scale, $internal-type, $flags, JOIN-SEP, JOIN-NULL);
+    return Nil if $written >= SEP-CONFLICT;
+    return Nil unless $written == $total;
+
+    my Str $flat = $buf.decode('utf-8');
+    my Str $nul  = chr(JOIN-NULL);
+
+    my @out = $flat.split(chr(JOIN-SEP)).List;
+
     my uint64 $got = @out.elems;
     while $got < $n { @out.push: ''; $got++ }
 
