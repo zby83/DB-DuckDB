@@ -1,6 +1,6 @@
 {
   "name": "DB::DuckDB",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "auth": "zef:skyter10086",
   "authors": [ "skyter10086" ],
   "api": "1",
@@ -25,6 +25,7 @@
     "DB::DuckDB::Chunk": "lib/DB/DuckDB/Chunk.rakumod",
     "DB::DuckDB::Appender": "lib/DB/DuckDB/Appender.rakumod",
     "DB::DuckDB::Decoder": "lib/DB/DuckDB/Decoder.rakumod",
+    "DB::DuckDB::Parquet": "lib/DB/DuckDB/Parquet.rakumod",
     "DB::DuckDB::VarcharShim": "lib/DB/DuckDB/VarcharShim.rakumod",
     "DB::DuckDB::VarcharShim::Native": "lib/DB/DuckDB/VarcharShim/Native.rakumod",
     "DB::DuckDB::Arrow": "lib/DB/DuckDB/Arrow.rakumod",

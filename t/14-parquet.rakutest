@@ -1,0 +1,229 @@
+use Test;
+use DB::DuckDB;
+use DB::DuckDB::Parquet;
+
+# Tests for the Parquet read/write path (0.8.0).
+#
+# DuckDB 2.0 has no Parquet function in its C API, so everything here goes
+# through SQL: `read_parquet(...)` for reading and `COPY ... TO ... (FORMAT
+# PARQUET)` for writing.  The value of the wrapper is that paths on the read
+# side are *bound* (a quote in a file name needs no escaping), writes quote
+# the target and the table name, and the options are validated instead of
+# pasted into the statement.
+#
+# Reads must be indistinguishable from a table scan: same column order, same
+# textual rendering of every type, same chunk/vector decoding path.
+
+my $db = DB::DuckDB.new;
+
+my $dir = $*TMPDIR.add("dkd-parquet-{$*PID}-{now.Int}");
+$dir.mkdir;
+
+sub cleanup(IO::Path $d)
+{
+    return unless $d.d;
+    if $*DISTRO.is-win {
+        run 'cmd', '/c', 'rmdir', '/s', '/q', $d.absolute, :!out, :!err;
+    }
+    else {
+        run 'rm', '-rf', $d.absolute, :!out, :!err;
+    }
+}
+
+END { cleanup($dir) }
+
+# ------------------------------------------------------- SQL builder purity
+is parquet-literal("it's"), "'it''s'", 'literal doubles the quote';
+is parquet-ident('a"b'), '"a""b"', 'identifier doubles the double quote';
+is parquet-source('t'), '"t"', 'table name is always quoted';
+is parquet-source('t', schema => 's'), '"s"."t"', 'schema is quoted too';
+is parquet-copy-sql('out.parquet', 'events'),
+   q{copy "events" to 'out.parquet' (format parquet)},
+   'copy statement for a table';
+is parquet-copy-sql('out.parquet', 'select 1', :sql),
+   'copy (select 1) to \'out.parquet\' (format parquet)',
+   'a query source is wrapped in parentheses';
+is parquet-read-sql(), 'select * from read_parquet(?)', 'plain read statement';
+is parquet-read-sql(:path-count(3)),
+   'select * from read_parquet([?, ?, ?])', 'one placeholder per path';
+is parquet-read-sql(:columns<i g>, :union-by-name, :filename),
+   'select "i", "g" from read_parquet(?, union_by_name = true, filename = true)',
+   'column list and boolean options';
+
+# -------------------------------------------------------------- round trip
+$db.execute(q{
+    create table t (i bigint, s varchar, d date, ts timestamp, m decimal(18,4),
+                    b boolean, n integer)
+});
+$db.execute(q{
+    insert into t values
+        (1, 'a', DATE '2026-10-29', TIMESTAMP '2026-10-29 12:34:56.123456', 1.25, true, NULL),
+        (2, 'bb', DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:59.999999', -0.5, false, 7),
+        (3, 'ccc', DATE '0001-12-31', TIMESTAMP '0001-12-31 00:00:00', 0, true, 0)
+});
+
+my $file = $dir.add('t.parquet');
+
+is $db.write-parquet($file.Str, 't'), 3, 'write-parquet returns the row count';
+ok $file.e, 'the file exists';
+cmp-ok $file.s, '>', 0, 'the file has content';
+
+is-deeply $db.read-parquet($file.Str).arrays.List,
+          $db.query('select * from t').arrays.List,
+          'reading the file gives exactly the table, value for value';
+
+is-deeply $db.read-parquet($file.Str).hashes.List,
+          $db.query('select * from t').hashes.List,
+          'hash rows match too';
+
+is-deeply $db.read-parquet($file.Str).names.List,
+          ('i', 's', 'd', 'ts', 'm', 'b', 'n'),
+          'column order survives';
+
+# Values keep DuckDB's textual rendering, which is the module-wide contract.
+is-deeply $db.read-parquet($file.Str).hashes[0]<d m n>.List,
+          ('2026-10-29', '1.2500', Any),
+          'date, decimal and NULL render as DuckDB renders them';
+is $db.read-parquet($file.Str).hashes[1]<m>, '-0.5000', 'a negative decimal survives';
+is $db.read-parquet($file.Str).hashes[2]<d>, '0001-12-31', 'a pre-epoch date survives';
+
+# ------------------------------------------------------------- write modes
+my $sqlfile = $dir.add('from-sql.parquet');
+is $db.write-parquet($sqlfile.Str, 'select i, s from t where i > 1', :sql), 2,
+   'query mode writes the select result';
+is-deeply $db.read-parquet($sqlfile.Str).names.List, ('i', 's'),
+          'query mode keeps only the selected columns';
+
+my $schemafile = $dir.add('from-schema.parquet');
+$db.execute('create schema extra');
+$db.execute('create table extra.t as select 42 as answer');
+is $db.write-parquet($schemafile.Str, 't', schema => 'extra'), 1,
+   'a schema-qualified table can be written';
+is $db.read-parquet($schemafile.Str).hashes[0]<answer>, 42, 'and it holds the right row';
+
+# Overwriting: DuckDB replaces the file, and the old contents must be gone.
+my $over = $dir.add('overwrite.parquet');
+$db.write-parquet($over.Str, 'select 1 as v', :sql);
+is $db.read-parquet($over.Str).hashes[0]<v>, 1, 'first write';
+$db.write-parquet($over.Str, 'select 2 as v', :sql);
+is $db.read-parquet($over.Str).hashes[0]<v>, 2, 'a second write replaces the file';
+
+# ------------------------------------------------------------- path shapes
+my $quoted = $dir.add("it's a file.parquet");
+is $db.write-parquet($quoted.Str, 'select 9 as v', :sql), 1,
+   'a target path with a quote and a space can be written';
+is $db.read-parquet($quoted.Str).hashes[0]<v>, 9, 'and read back';
+
+my $unicode = $dir.add('中文名.parquet');
+$db.write-parquet($unicode.Str, 'select 7 as v', :sql);
+is $db.read-parquet($unicode.Str).hashes[0]<v>, 7, 'a unicode path round-trips';
+
+# ------------------------------------------------------- multiple files
+my $a = $dir.add('many-a.parquet');
+my $b = $dir.add('many-b.parquet');
+$db.write-parquet($a.Str, "select 1 as i, 'one' as s", :sql);
+$db.write-parquet($b.Str, "select 2 as i, 'two' as s", :sql);
+
+is $db.read-parquet([$a.Str, $b.Str]).hashes.elems, 2,
+   'a list of paths is read as one result set';
+is $db.read-parquet([$a.Str, $b.Str], :union-by-name).hashes.elems, 2,
+   'union_by_name accepts a bound list too';
+is-deeply $db.read-parquet([$a.Str, $b.Str]).column(0).List, (1, 2),
+          'both files contribute rows';
+is $db.read-parquet($dir.add('many-*.parquet').Str).hashes.elems, 2,
+   'a glob is expanded by DuckDB';
+is-deeply $db.read-parquet($dir.add('many-*.parquet').Str, :filename).names.List,
+          ('i', 's', 'filename'), 'filename adds the source column';
+cmp-ok $db.read-parquet($dir.add('many-*.parquet').Str, :filename).column(2).unique.elems,
+       '==', 2, 'filename distinguishes the two files';
+
+# ------------------------------------------------------------ column pruning
+is-deeply $db.read-parquet($file.Str, columns => 's').names.List, ('s',),
+          'a single column name works without a list';
+is-deeply $db.read-parquet($file.Str, columns => <s n>).names.List, ('s', 'n'),
+          'a column list is honoured';
+
+# --------------------------------------------------------------- metadata
+my %meta = $db.parquet-metadata($file.Str)[0];
+is %meta<num_rows>, 3, 'footer reports the row count';
+is %meta<num_row_groups>, 1, 'a tiny file is one row group';
+is %meta<format_version>, 1, 'format version is reported';
+
+my @schema = $db.parquet-schema($file.Str);
+is-deeply @schema.grep({ $_<name> eq 'i' })[0]<type>, 'INT64', 'bigint is stored as INT64';
+is-deeply @schema.grep({ $_<name> eq 's' })[0]<type>, 'BYTE_ARRAY', 'varchar is BYTE_ARRAY';
+is-deeply @schema.grep({ $_<name> eq 'd' })[0]<converted_type>, 'DATE', 'date keeps its converted type';
+
+is $db.parquet-row-groups($file.Str).elems, 7, 'one column chunk per column';
+
+# ------------------------------------------------------------- writer options
+my $big = $dir.add('big.parquet');
+$db.execute('create table big as select i::bigint as i, i::varchar as s from range(10000) t(i)');
+is $db.write-parquet($big.Str, 'big', row-group-size => 2500), 10000, 'row_group_size is accepted';
+cmp-ok $db.parquet-metadata($big.Str)[0]<num_row_groups>, '>', 1,
+       'a small row_group_size produces more than one group';
+is $db.parquet-row-groups($big.Str).elems,
+   $db.parquet-metadata($big.Str)[0]<num_row_groups> * 2,
+   'row group metadata is groups x columns';
+
+my $zstd = $dir.add('zstd.parquet');
+$db.write-parquet($zstd.Str, 'big', compression => 'zstd');
+is-deeply $db.parquet-row-groups($zstd.Str).map({ $_<compression> }).unique.List, ('ZSTD',),
+          'compression zstd reaches the file';
+
+my $plain = $dir.add('plain.parquet');
+$db.write-parquet($plain.Str, 'big', compression => 'uncompressed');
+is-deeply $db.parquet-row-groups($plain.Str).map({ $_<compression> }).unique.List, ('UNCOMPRESSED',),
+          'compression uncompressed reaches the file';
+cmp-ok $zstd.s, '<', $plain.s, 'zstd really is smaller';
+
+# ------------------------------------------------------------- error paths
+throws-like { $db.write-parquet($dir.add('x.parquet').Str, 't', compression => 'lzo') },
+            DB::DuckDB::Error,
+            message => /unsupported/,
+            'an unknown codec is rejected before it reaches SQL';
+
+throws-like { $db.write-parquet($dir.add('x.parquet').Str, 't', row-group-size => 0) },
+            DB::DuckDB::Error,
+            message => /positive/,
+            'a non-positive row_group_size is rejected';
+
+throws-like { $db.read-parquet($dir.add('nope.parquet').Str) },
+            Exception,
+            message => /found/,
+            'a missing file raises DuckDB IO error';
+
+# ------------------------------------------------------------------ edges
+my $empty = $dir.add('empty.parquet');
+is $db.write-parquet($empty.Str, 'select 1 as v where false', :sql), 0,
+   'an empty result can be written';
+is $db.read-parquet($empty.Str).hashes.elems, 0, 'and reads back as zero rows';
+is-deeply $db.read-parquet($empty.Str).names.List, ('v',), 'the schema survives zero rows';
+
+# --------------------------------------------------------------- partitioning
+my $part = $dir.add('part');
+is $db.write-parquet($part.Str, 'select i % 2 as p, i::bigint as i from range(10) t(i)',
+                     :sql, partition-by => 'p', overwrite-or-ignore => True), 10,
+   'partition_by with a single column name';
+ok $part.d, 'the write created a partitioned directory';
+is $part.dir.elems, 2, 'one subdirectory per partition value';
+is $db.read-parquet($part.Str, hive-partitioning => True).hashes.elems, 10,
+   'hive partitioning reads the directory back';
+# The partition column is not stored in the files; hive_partitioning adds it
+# back as the last column, which is why it is column 1 here and not column 0.
+is-deeply $db.read-parquet($part.Str, hive-partitioning => True).names.List,
+          ('i', 'p'), 'the partition column is appended by hive_partitioning';
+is-deeply $db.read-parquet($part.Str, hive-partitioning => True).column(1).unique.List.sort.List,
+          (0, 1), 'and it carries the directory values';
+
+# -------------------------------------------------------- streaming and views
+my $streamed = $db.read-parquet($big.Str, :stream);
+ok $streamed.is-streaming, 'the stream flag reaches the result';
+is $streamed.chunks.map({ .size }).sum, 10000, 'streaming yields every row';
+
+is $db.read-parquet($big.Str).column-views[0].sum, 49995000,
+   'a lazy column view works on a Parquet scan';
+is $db.read-parquet($big.Str).column-views[0].count, 10000,
+   'and reports the right count';
+
+done-testing;

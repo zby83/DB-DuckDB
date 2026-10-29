@@ -52,6 +52,10 @@ Early but working. Implemented and covered by tests:
 * writes: `appender`, `insert-rows`, `execute-many`, and the `DB::DuckDB::Appender` handle
   (`append-row` / `append-rows` / `flush` / `close` / `rows` / `width`), all routed through
   DuckDB's appender
+* parquet: `read-parquet` (a file, a glob or a list; `:union-by-name`, `:filename`,
+  `:hive-partitioning`, `:columns`, `:stream`), `write-parquet` (a table or a query, with
+  compression / row-group-size / partitioning), `parquet-metadata`, `parquet-schema`,
+  `parquet-row-groups`
 * `DB::DuckDB::Arrow`: `arrow-chunk`, `with-arrow-chunks` — Arrow C data interface views, no Arrow extension and no NanoArrow
 
 Results are read chunk by chunk out of the vectors and decoded in Raku (`DB::DuckDB::Decoder`),
@@ -65,8 +69,7 @@ were never destroyed cost ~235 KB each, which is what made a 200k-row query leak
 round; the whole suite now runs flat across hundreds of rounds.
 
 Not implemented (yet): callbacks/UDFs, extension loading, and anything that needs a by-value
-struct return (see *Design notes*). Parquet is reachable through SQL (`read_parquet`,
-`COPY ... TO`), but no dedicated helper is bound for it yet.
+struct return (see *Design notes*).
 
 ## Requirements
 
@@ -409,6 +412,61 @@ A chunk fetched from the result is owned by the caller: `arrow-chunk` destroys
 it right after the conversion has copied the data into Arrow-owned buffers, so
 the Arrow view does not keep the DuckDB result alive.
 
+## Parquet
+
+DuckDB 2.0's C API has no Parquet entry point -- there is nothing named
+`parquet` in `duckdb.h`. The format is reachable only through SQL, so the
+driver wraps `read_parquet(...)` and `COPY ... TO ... (FORMAT PARQUET)` instead
+of pretending a binding exists. Rows read from a file travel through the same
+chunk/vector path a table scan uses, which is why the VARCHAR, temporal,
+DECIMAL and ENUM C channels apply unchanged.
+
+```raku
+# read: a file, a glob, or a list of files
+for $db.read-parquet('sales.parquet').hashes -> %row { ... }
+$db.read-parquet('data/*.parquet', :union-by-name, :filename).column-views[0].sum;
+$db.read-parquet(<a.parquet b.parquet>, :union-by-name);
+
+# write: a table, or a query
+$db.write-parquet('out.parquet', 'events');                    # returns rows written
+$db.write-parquet('out.parquet', 'select * from events', :sql);
+$db.write-parquet('out.z.parquet', 'events', :compression<zstd>, :row-group-size(250_000));
+$db.write-parquet('out/part', 'events', :partition-by<day region>);
+
+# footer only
+$db.parquet-metadata('out.parquet')[0]<num_rows num_row_groups format_version>;
+$db.parquet-schema('out.parquet');
+$db.parquet-row-groups('out.parquet');
+```
+
+Read paths bind the file names as parameters, one placeholder per path, so a
+file whose name contains a quote needs no escaping. Writes have to interpolate
+the target and the table name, so both go through the same literal and
+identifier quoting used internally, and `compression` is validated against the
+codec list before the statement is built.
+
+Options: `:union-by-name`, `:filename`, `:hive-partitioning`, `:columns`,
+`:stream` when reading; `:sql`, `:schema`, `:compression`, `:row-group-size`,
+`:partition-by`, `:overwrite-or-ignore` when writing. `COPY` replaces an
+existing file by default; `:overwrite-or-ignore` matters for partitioned
+directories that already hold files. `:row-group-size` is only honoured at
+2048-row vector boundaries, so the real groups come out as multiples of that.
+
+Measured on 1M rows x 4 columns (best of 3, single process, zstd):
+
+| operation | time | notes |
+|---|---:|---|
+| `write-parquet` (COPY) | 0.033 s | 2.05 MiB, 0.03 µs/row |
+| `execute-many`, 20k rows | 0.226 s | 11.3 µs/row, ~400x slower per row |
+| read `BIGINT`, 1M values | 0.58 s | table scan 0.58 s |
+| read `VARCHAR`, 1M values | 1.15 s | table scan 1.20 s |
+| read all four columns | 5.08 µs/row | table scan 5.05 µs/row |
+| first streamed chunk | 19.8 ms | table scan 37.7 ms |
+| `parquet-metadata` (footer) | 0.6 ms | does not read data pages |
+
+The reader is not a separate decode path, and does not need to be: reading a
+Parquet file costs what reading the equivalent table costs, within noise.
+
 ## Environment switches
 
 | variable | effect |
@@ -543,6 +601,8 @@ raku -Ilib t/12-temporal.rakutest       # date/time/timestamp rendering vs DuckD
                                         # pre-epoch and extreme values, NULLs, lazy views
 raku -Ilib t/13-decimal-enum.rakutest   # decimal widths 4..38 incl. the 128 bit slot and the
                                         # all-fraction quirk; enum dictionaries and NULLs
+raku -Ilib t/14-parquet.rakutest        # parquet round trip, path shapes (quotes, unicode,
+                                        # glob, list), options, footer metadata, partitioning
 ```
 
 No `prove` harness is required -- each file is a standalone `Test` script.

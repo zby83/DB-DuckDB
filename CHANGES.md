@@ -15,6 +15,44 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.8.0 - 2026-10-29
+
+### Added
+
+* **Parquet read and write, on top of the SQL layer.** `duckdb.h` contains nothing named
+  `parquet` in DuckDB 2.0 -- there is no C entry point to bind -- so `DB::DuckDB::Parquet`
+  composes the two statements that do exist: the `read_parquet(...)` table function and
+  `COPY ... TO ... (FORMAT PARQUET)`. New methods on both the driver and the connection:
+  `read-parquet` (a path, a glob, or a list of paths; `:union-by-name`, `:filename`,
+  `:hive-partitioning`, `:columns`, `:stream`), `write-parquet` (a table or a query; `:sql`,
+  `:schema`, `:compression`, `:row-group-size`, `:partition-by`, `:overwrite-or-ignore`), and
+  `parquet-metadata` / `parquet-schema` / `parquet-row-groups` for the footer.
+* **Reads bind their file names**, one placeholder per path (the list form is
+  `read_parquet([?, ?])`), so a path containing a quote needs no escaping and cannot be spliced
+  into SQL. Writes must interpolate the target path and the table name, so both go through the
+  same literal/identifier quoting the rest of the driver uses, and `compression` is validated
+  against the codec whitelist before the statement is built.
+* `t/14-parquet.rakutest` (64 assertions): round trip for every value type, quote/space/unicode
+  paths, glob and list reads, column pruning, footer metadata, overwrite semantics, error
+  paths, partitioned writes, streaming and lazy views.
+* `tools/perf/bench-parquet.raku`.
+
+### Notes
+
+* **A Parquet scan is not a second decode path.** Rows arrive as the same chunks and vectors a
+  table scan produces, so the VARCHAR, temporal and DECIMAL C channels apply unchanged. On 1M
+  rows x 4 columns: `BIGINT` 0.58 s from Parquet against 0.58 s from the table, `VARCHAR` 1.15
+  against 1.20, all four columns 5.08 against 5.05 µs/row. The first streamed chunk is *faster*
+  (19.8 ms against 37.7 ms) because less data is read off disk.
+* Writing is `COPY`: 1M rows x 4 columns into a 2.05 MiB zstd file in 0.033 s, against
+  11.3 µs/row for the `INSERT` path through `execute-many` -- roughly 400x per row.
+* `row-group-size` is honoured only at 2048-row vector boundaries, so real row groups come out
+  as multiples of that. That is DuckDB's behaviour; it is recorded here because the option name
+  suggests finer control.
+* Reading a partitioned directory leaves the partition column out of the files and
+  `hive_partitioning` appends it after the stored columns, which is worth knowing when reading
+  by column index.
+
 ## 0.7.2 - 2026-10-29
 
 ### Changed

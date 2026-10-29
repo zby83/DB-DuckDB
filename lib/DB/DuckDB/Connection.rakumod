@@ -4,6 +4,7 @@ use DB::DuckDB::Error;
 use DB::DuckDB::Statement;
 use DB::DuckDB::Decoder;
 use DB::DuckDB::Appender;
+use DB::DuckDB::Parquet;
 
 class DB::DuckDB::Connection does DB::Connection
 {
@@ -522,5 +523,120 @@ class DB::DuckDB::Connection does DB::Connection
 
         return self!atomically($run) if $transaction;
         $run();
+    }
+
+    # ------------------------------------------------------------- parquet
+    #
+    # Parquet has no C API entry point in DuckDB 2.0 (see the note at the top
+    # of DB::DuckDB::Parquet), so these methods compose SQL around the
+    # `read_parquet` table function and `COPY ... TO`.  Read paths bind the
+    # file names, which is why a path with a quote in it works unchanged and
+    # no escaping is needed on the way in.
+
+    #| Read a Parquet file -- or a glob like `dir/*.parquet` -- as an ordinary
+    #| result set, decoded by the same chunk/vector path a table scan uses.
+    #|
+    #|     $db.read-parquet('sales.parquet').column-views[0].sum;
+    #|     $db.read-parquet('dir/*.parquet', :union-by-name, :filename);
+    #|     $db.read-parquet('dir/*.parquet', :columns<a b>);
+    #|
+    #| `:hive-partitioning` is left to DuckDB when not given (`hive_partitioning`
+    #| is inferred).  `:filename` adds a `filename` column naming the source
+    #| file; `:union-by-name` merges files whose column order differs.
+    #|
+    #| The rows are materialised unless `:stream` is passed, so the result
+    #| cannot be read twice -- use `.column-views`, `arrays` or `hashes` once.
+    multi method read-parquet(Str:D $path,
+                              Bool :union-by-name($union-by-name) = False,
+                              Bool :$filename = False,
+                              Bool :hive-partitioning($hive-partitioning),
+                              :columns($columns),
+                              Bool :$stream = False)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+
+        self.query(
+            parquet-read-sql(:columns($columns), :union-by-name($union-by-name),
+                             :filename($filename),
+                             :hive-partitioning($hive-partitioning)),
+            $path, :$stream,
+        );
+    }
+
+    #| Read several Parquet files as one result set.  The list is bound one
+    #| placeholder per file, so the names are never spliced into SQL.
+    #|
+    #|     $db.read-parquet(<a.parquet b.parquet>, :union-by-name);
+    multi method read-parquet(@paths,
+                              Bool :union-by-name($union-by-name) = False,
+                              Bool :$filename = False,
+                              Bool :hive-partitioning($hive-partitioning),
+                              :columns($columns),
+                              Bool :$stream = False)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+        die DB::DuckDB::Error.new(message => 'read-parquet needs at least one path')
+            unless @paths.elems;
+
+        self.query(
+            parquet-read-sql(:columns($columns), :union-by-name($union-by-name),
+                             :filename($filename),
+                             :hive-partitioning($hive-partitioning),
+                             :path-count(@paths.elems)),
+            |@paths, :$stream,
+        );
+    }
+
+    #| Write a table or a query to a Parquet file and return the row count.
+    #|
+    #|     $db.write-parquet('out.parquet', 'events');                    # table
+    #|     $db.write-parquet('out.parquet', 'select * from events where ok', :sql);
+    #|     $db.write-parquet('out/z.parquet', 'events', :compression<zstd>,
+    #|                       :row-group-size(250_000));
+    #|     $db.write-parquet('out/part', 'events', :partition-by<day region>);
+    #|
+    #| DuckDB overwrites an existing file with the same name; pass
+    #| `:overwrite-or-ignore` when writing into a partitioned directory that
+    #| may already hold files.  `$source` is a table name by default and is
+    #| quoted as one, so a name that looks like SQL cannot escape.
+    method write-parquet(Str:D $path, Str:D $source, Bool :$sql = False, Str :$schema,
+                         Str :$compression, Int :row-group-size($row-group-size),
+                         :partition-by($partition-by),
+                         Bool :overwrite-or-ignore($overwrite-or-ignore) = False --> Int)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+
+        self.execute(
+            parquet-copy-sql($path, $source, :$sql, :$schema, :$compression,
+                             :row-group-size($row-group-size),
+                             :partition-by($partition-by),
+                             :overwrite-or-ignore($overwrite-or-ignore)),
+            :finish(False),
+        );
+    }
+
+    #| Footer metadata, one Hash per file: `num_rows`, `num_row_groups`,
+    #| `format_version`, `created_by`, `file_name`, ...  Reads only the footer.
+    method parquet-metadata(Str:D $path --> List)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+        self.query('select * from parquet_file_metadata(?)', $path).hashes.List;
+    }
+
+    #| Column layout as stored in the file: `name`, `type` (physical),
+    #| `converted_type`, `logical_type`, `num_children`, ...
+    method parquet-schema(Str:D $path --> List)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+        self.query('select * from parquet_schema(?)', $path).hashes.List;
+    }
+
+    #| Per row group and per column: compression, sizes, encodings, statistics.
+    #| One row per column chunk, so a file with N row groups and C columns
+    #| yields N x C rows.
+    method parquet-row-groups(Str:D $path --> List)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+        self.query('select * from parquet_metadata(?)', $path).hashes.List;
     }
 }

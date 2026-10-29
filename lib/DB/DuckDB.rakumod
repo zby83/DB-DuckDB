@@ -241,4 +241,52 @@ class DB::DuckDB does DB
     {
         self.session.execute-many($sql, @params, :$transaction);
     }
+
+    # ------------------------------------------------------------- parquet
+
+    #| Read a Parquet file, or a glob of them, as a normal result set.  See
+    #| DB::DuckDB::Connection.read-parquet for the options.
+    #|
+    #|     $db.read-parquet('sales.parquet').hashes;
+    #|     $db.read-parquet('dir/*.parquet', :union-by-name, :filename);
+    #|
+    #| The two candidates exist because a list of paths must stay one argument:
+    #| forwarding through `*@args` would flatten it into several positionals.
+    multi method read-parquet(Str:D $path, *%options)
+    {
+        self.session.read-parquet($path, |%options);
+    }
+
+    multi method read-parquet(@paths, *%options)
+    {
+        self.session.read-parquet(@paths, |%options);
+    }
+
+    #| Write a table or a query to Parquet and return the row count.  See
+    #| DB::DuckDB::Connection.write-parquet for the options.
+    #|
+    #|     $db.write-parquet('out.parquet', 'events');
+    #|     $db.write-parquet('out.parquet', 'select * from events', :sql);
+    method write-parquet(*@args, *%options)
+    {
+        self.session.write-parquet(|@args, |%options);
+    }
+
+    #| File-level Parquet metadata (footer only).
+    method parquet-metadata(Str:D $path --> List)
+    {
+        self.session.parquet-metadata($path);
+    }
+
+    #| Physical/logical column layout of a Parquet file.
+    method parquet-schema(Str:D $path --> List)
+    {
+        self.session.parquet-schema($path);
+    }
+
+    #| Per row group and per column statistics.
+    method parquet-row-groups(Str:D $path --> List)
+    {
+        self.session.parquet-row-groups($path);
+    }
 }

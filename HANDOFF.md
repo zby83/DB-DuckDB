@@ -4,18 +4,20 @@
 > 交接时点：2026-10-29，提交 `f66db4e`，工作区干净。
 > **0.7.2 补记**：§8.3 的 README 过时描述与 `stamp-file` / `abi-stamp` 死代码已清理
 > （提交 `f22811a`），Windows 13 测试与 WSL `zef install` 双平台复核通过。
+> **0.8.0 补记**：§8.1 的 Parquet 直读写已落地（`DB::DuckDB::Parquet` + 驱动/连接方法），
+> 实测读 Parquet 与读表同速、写 1M×4 列 0.033 s，详见 §8.1 与 CHANGES 0.8.0。
 
 ---
 
 ## 0. 三十秒版本
 
 一个 Raku 的 DuckDB 驱动（NativeCall 绑定 libduckdb 2.x，实现 `DB` role）。
-当前 0.7.1 的状态：**读取路径的性能改造已收尾**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
-都有 C 通道从原生载荷直接渲染，剩余项只有 Parquet 直读写。
+当前 0.8.0 的状态：**读取路径的性能改造已收尾**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
+都有 C 通道从原生载荷直接渲染；Parquet 读写已在 0.8.0 接上（走 SQL 层，见 §8.1）。
 
-- 13 个测试文件，Windows 与 WSL Ubuntu 双平台全绿
+- 14 个测试文件（403 个断言），Windows 与 WSL Ubuntu 双平台全绿
 - 无 C 编译器时全线回落到纯 Raku，功能不变、只是慢
-- 遗留：Parquet 直读写（未做）；README 有两处过时描述（见 §8.3）
+- 遗留：VARCHAR 批量造 Str（判定线未达，§8.2）；Arrow 无 shim 路径的释放（§8.4）；shim 缓存清理（§8.5）
 
 ---
 
@@ -56,6 +58,7 @@ lib/DB/DuckDB/Connection.rakumod   连接、prepared 缓存、事务
 lib/DB/DuckDB/Statement.rakumod    占位符绑定（? 与 $name；DuckDB 不支持 :name）
 lib/DB/DuckDB/Result.rakumod       结果读取总调度：解码路径选择、shim 探测、纯 Raku 回落
 lib/DB/DuckDB/Decoder.rakumod      逐值通用解码器（所有回落路径的终点）
+lib/DB/DuckDB/Parquet.rakumod      Parquet 读写的 SQL 构造：路径绑定、字面量/标识符转义、选项白名单
 lib/DB/DuckDB/Chunk.rakumod        chunk 包装、生命周期
 lib/DB/DuckDB/ColumnView.rakumod   零装箱列视图（0.6.8 起是真惰性）
 lib/DB/DuckDB/Appender.rakumod     批量写入
@@ -196,10 +199,23 @@ t/01..13-*.rakutest                测试，13 个，可单独 raku 运行
 
 ## 8. 未完成事项（按 ROI 排序）
 
-### 8.1 Parquet 直读写 —— 端到端最大未做项
-DuckDB 的 Parquet 读写完全没接。预期做法：`COPY ... TO/FROM` 之外，直接用
-`duckdb_read_parquet` 之类的表函数把结果当普通 result 读；写入侧可考虑 `Appender` 到底层表后 `COPY`。
-没有现成探针，需要先测「读 Parquet vs 读同数据 DuckDB 表」的差距再决定。
+### 8.1 Parquet 直读写 —— 0.8.0 已完成
+`duckdb.h`（2.0）里**没有任何 parquet 符号**，所以不存在可绑的 C 入口，"直"只能落在 SQL：
+读走 `read_parquet(...)` 表函数，写走 `COPY ... TO ... (FORMAT PARQUET)`。新增
+`DB::DuckDB::Parquet` 负责构造 SQL、转义与白名单校验，驱动与连接各挂
+`read-parquet` / `write-parquet` / `parquet-metadata` / `parquet-schema` / `parquet-row-groups`。
+
+关键设计（改代码前必读）：
+- **读侧路径全部绑定**（多文件是 `read_parquet([?, ?])`，一个占位符一路径），所以带单引号的
+  路径不需要转义；**写侧必须插值**目标路径与表名，走 `parquet-literal` / `parquet-ident`。
+- 读 Parquet 不是第二条解码路径：走同一套 chunk/vector，VARCHAR/时间/DECIMAL 的 C 通道自动生效。
+- `row_group_size` 只在 2048 行 vector 边界生效，实际行组是它的整数倍。
+- 分区目录读取时分区列不在文件里，`hive_partitioning` 把它**追加在最后**，按列序号读会踩到。
+
+实测（1M 行 × 4 列，best-of-3，单进程，zstd）：写 0.033 s / 2.05 MiB；读 `BIGINT` 0.58 s
+（表扫描 0.58）、`VARCHAR` 1.15（表 1.20）、四列 5.08 µs/行（表 5.05）、首块 19.8 ms
+（表 37.7）；`parquet-metadata` 只读 footer，0.6 ms。对比 `execute-many` 的 11.3 µs/行，
+COPY 写每行快约 400 倍。
 
 ### 8.2 VARCHAR 批量造 Str —— 判定线未达
 判定条件是 <0.4 µs/值，当前 0.95–1.33。要再往下只能减少逐值 `substr`（已确认瓶颈在 Raku `substr`，
@@ -234,6 +250,7 @@ Get-ChildItem t\*.rakutest | Sort-Object Name | ForEach-Object {
 # 读写基准
 raku -Ilib tools/perf/bench-write.raku <sql|prepared|insert-rows|exec-many|appender> 100000 1000
 raku -Ilib tools/perf/bench-varchar-shapes.raku
+raku -Ilib tools/perf/bench-parquet.raku 1000000
 raku -Ilib tools/perf/bench-temporal.raku 1000000
 raku -Ilib tools/perf/probe-dec-enum.raku 1000000
 
@@ -269,9 +286,9 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 - [x] 工作区干净，`f66db4e` 已推 `origin/master`
 - [x] Windows：13 个测试 notok=0
 - [x] WSL Ubuntu：`zef install` Testing [OK] → Installing
-- [ ] Parquet 直读写（未做）
-- [ ] README 两处过时描述（§8.3）
-- [ ] `stamp-file` / `abi-stamp` 死代码清理
+- [x] Parquet 直读写 —— 0.8.0
+- [x] README 两处过时描述（§8.3）—— 0.7.2
+- [x] `stamp-file` / `abi-stamp` 死代码清理 —— 0.7.2
 
 ---
 
