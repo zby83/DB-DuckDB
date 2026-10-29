@@ -49,6 +49,9 @@ Early but working. Implemented and covered by tests:
 * connection: `prepare`, `prepare-nocache`, `query`, `execute`, `begin`, `commit`, `rollback`, `ping`, `finish`
 * statement: positional `?` and named `$name` placeholders (DuckDB syntax; `:name` is not supported), binding and rebinding, `execute`
 * result: `value`, `row`, `array`, `hash`, `arrays`, `hashes`, `column`, `column-view`, `column-views`, `column-arrays`, `:parallel`, `:degree`, `:stream`, `chunks`, `is-streaming`, `names`, `rows`, `rows-changed`, `free`
+* writes: `appender`, `insert-rows`, `execute-many`, and the `DB::DuckDB::Appender` handle
+  (`append-row` / `append-rows` / `flush` / `close` / `rows` / `width`), all routed through
+  DuckDB's appender
 * `DB::DuckDB::Arrow`: `arrow-chunk`, `with-arrow-chunks` — Arrow C data interface views, no Arrow extension and no NanoArrow
 
 Results are read chunk by chunk out of the vectors and decoded in Raku (`DB::DuckDB::Decoder`),
@@ -61,12 +64,13 @@ including the chunks `column-views` holds for lazy decoding (released in `free`)
 were never destroyed cost ~235 KB each, which is what made a 200k-row query leak ~23 MB per
 round; the whole suite now runs flat across hundreds of rounds.
 
-Not implemented (yet): callbacks/UDFs, extension loading, `Appender`, and anything that needs a
-by-value struct return (see *Design notes*).
+Not implemented (yet): callbacks/UDFs, extension loading, and anything that needs a by-value
+struct return (see *Design notes*). Parquet is reachable through SQL (`read_parquet`,
+`COPY ... TO`), but no dedicated helper is bound for it yet.
 
 ## Requirements
 
-* Raku 6.d / Rakudo (tested on Rakudo 2025.06, Windows 11)
+* Raku 6.d / Rakudo (tested on Rakudo 2026.09, Windows 11 and WSL Ubuntu)
 * `DB`, plus `Alien::Libduckdb`, which puts a libduckdb where this module can
   find it: a prebuilt archive in seconds, a cmake source build as fallback
   (5-20 minutes). `zef` resolves both automatically.

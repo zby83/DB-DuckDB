@@ -64,12 +64,13 @@ sub cache-candidates(--> List)
 }
 
 sub lib-file(IO::Path $dir --> IO::Path)   { $dir.add('libduckdb-varchar-shim' ~ native-ext()) }
-sub stamp-file(IO::Path $dir --> IO::Path) { $dir.add('libduckdb-varchar-shim.abi') }
 
 #| ABI stamp belonging to one library file.  It has to be per file, not per
 #| directory: a directory can hold the old shared library (locked by another
 #| process, impossible to replace) next to fresh per-process builds, and a
-#| directory-wide stamp would then vouch for the stale one.
+#| directory-wide stamp would then vouch for the stale one.  An explicit stamp
+#| beats comparing mtimes, which this Rakudo reports as a negative Instant for
+#| freshly written files.
 sub lib-stamp(IO::Path $lib --> IO::Path) { IO::Path.new($lib.absolute ~ '.abi') }
 
 #| ABI a library was built for, '' when unknown (no stamp, or an old build).
@@ -107,8 +108,8 @@ sub cached-libs(IO::Path $dir --> List)
 
 #| Epoch seconds encoded in a per-process build name, 0 when the name is the
 #| shared one.  Taken from the name rather than the mtime because this Rakudo
-#| reports a negative Instant for recently written files (see the note on
-#| abi-stamp), which made fresh builds look hours old.
+#| reports a negative Instant for recently written files (measured: -1.97 for
+#| a file written minutes ago), which made fresh builds look hours old.
 sub lib-epoch(IO::Path $lib --> Int)
 {
     my $b = $lib.basename;
@@ -152,13 +153,6 @@ sub dir-usable(IO::Path $dir --> Bool)
         $probe.e.not;
     } // False;
 }
-
-#| Stamp recording which ABI the cached library was built for.  It exists
-#| because the mtime comparison below cannot be trusted: this Rakudo returns
-#| a negative Instant for some files (measured: -1.97 for a file written
-#| minutes ago), which made `out.modified >= src.modified` true for a library
-#| that predated the source by hours.
-sub abi-stamp(--> IO::Path) { cache-dir.add('libduckdb-varchar-shim.abi') }
 
 #| Compilers to try, in order.  An explicit DB_DUCKDB_CC / CC wins, then the
 #| usual names on PATH, then the toolchain locations that are commonly on

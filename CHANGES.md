@@ -15,6 +15,24 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.7.2 - 2026-10-29
+
+### Changed
+
+* **The README is back in step with the code.** *Status* no longer lists `Appender` as
+  unimplemented -- it has existed since 0.6.0 and `t/05-appender.rakutest` covers it -- and now
+  lists the write API among the implemented surface. *Requirements* names the versions actually
+  tested: Rakudo 2026.09 on Windows 11 and on WSL Ubuntu, instead of 2025.06 on Windows only.
+  The same paragraph now says that Parquet is reachable through SQL (`read_parquet`,
+  `COPY ... TO`) while no dedicated helper is bound for it, so the remaining gap is stated
+  without implying the format is unusable.
+
+### Removed
+
+* `stamp-file` and `abi-stamp` in `DB::DuckDB::VarcharShim`, both dead since the cache moved to
+  per-library `.abi` stamps written by `lib-stamp`. The reason mtime comparison cannot be
+  trusted on this Rakudo is kept as a note on `lib-stamp`, so the knowledge survives the code.
+
 ## 0.7.1 - 2026-10-29
 
 ### Fixed
