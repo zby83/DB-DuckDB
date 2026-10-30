@@ -8,13 +8,15 @@
 > 实测读 Parquet 与读表同速、写 1M×4 列 0.033 s，详见 §8.1 与 CHANGES 0.8.0。
 > **0.8.1 补记**：§8.4 的 Arrow 无 shim 释放泄漏已修（缓存 callable，+69 MB → +2 MB），
 > 并补 `DB_DUCKDB_NO_ARROW_SHIM=1`。
+> **0.8.2 补记**：§8.4 又补两处——无编译器时「回落」原本会抛异常（已在调用前探测库）、
+> Arrow shim 构建补齐并发加固（私有名 + per-file ABI 戳）；另清 5 处注释乱码。
 
 ---
 
 ## 0. 三十秒版本
 
 一个 Raku 的 DuckDB 驱动（NativeCall 绑定 libduckdb 2.x，实现 `DB` role）。
-当前 0.8.1 的状态：**读取路径的性能改造已收尾**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
+当前 0.8.2 的状态：**读取路径的性能改造已收尾**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
 都有 C 通道从原生载荷直接渲染；Parquet 读写已在 0.8.0 接上（走 SQL 层，见 §8.1）；
 Arrow 无 shim 路径的释放泄漏在 0.8.1 修掉（§8.4）。
 
@@ -229,7 +231,7 @@ COPY 写每行快约 400 倍。
 - `## Requirements` 写 *tested on Rakudo 2025.06, Windows 11* —— 实际双平台 2026.09 验证通过
 - 顺手可清：`VarcharShim.rakumod` 里 `stamp-file` / `abi-stamp` 已无调用方
 
-### 8.4 Arrow 在「无 shim」路径上的释放 —— 0.8.1 已修
+### 8.4 Arrow 在「无 shim」路径上的释放 —— 0.8.1 已修，0.8.2 收尾
 根因不是所有权语义，而是 **`nativecast(:(Pointer), $ptr)` 每次都会造一个新的 native call
 stub，且 VM 不回收**。实测：release 指针在所有 chunk 上是同一个（245 个 chunk 只有 1 个不同
 值），所以按指针值缓存 Code 即可，一次 cast 终身复用；`Lock` 只保护首次填充。
@@ -237,6 +239,15 @@ stub，且 VM 不回收**。实测：release 指针在所有 chunk 上是同一�
 对比（60 轮 × 5 万行，约 1500 次释放）：修前 +69 MB，修后 +2 MB（GC 噪声），有 shim 时 +5 MB。
 同时补了 `DB_DUCKDB_NO_ARROW_SHIM=1`（此前 Arrow 没有对应 VARCHAR 的禁用开关），
 `t/11` 增加 2 条断言专测这条路径，否则它只能靠「机器上没有编译器」偶然触发。
+
+**0.8.2 又补了两处**（都是查遗留时发现的，不是新功能）：
+1. **所谓「无编译器回落」原本不成立**：`require` 只能证明模块能编译，`is native(&shim-library)`
+   是惰性解析，所以真正的失败被推迟到第一次 native 调用——那时数组已在手上、没有第二条释放路。
+   现在先问 shim 模块「库到底存不存在」再决定用不用。验证方法：在库该在的位置放一个同名**目录**
+   让编译必然失败，`t/11` 在这条路上仍然 17/17 通过而不是抛异常。
+2. **Arrow shim 的构建补齐了 0.7.1 给 VARCHAR shim 做过的并发加固**：编译产物先落到私有名
+   `libduckdb-arrow-shim-<pid>-<epoch>.<ext>`，共享名空闲时才 rename；ABI 戳改成 per-file
+   （`<lib>.abi`）而非目录级。6 进程并发首建 6/6 通过。
 
 ### 8.5 shim 缓存目录清理
 `~/.local/share/DB-DuckDB`（或 `DB_DUCKDB_SHIM_CACHE`）会留下历史 ABI 的
@@ -296,6 +307,7 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 - [x] WSL Ubuntu：`zef install` Testing [OK] → Installing
 - [x] Parquet 直读写 —— 0.8.0
 - [x] Arrow 无 shim 释放泄漏 —— 0.8.1
+- [x] Arrow 无编译器回落失效 + shim 并发加固 —— 0.8.2
 - [x] README 两处过时描述（§8.3）—— 0.7.2
 - [x] `stamp-file` / `abi-stamp` 死代码清理 —— 0.7.2
 

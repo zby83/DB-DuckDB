@@ -77,7 +77,7 @@ method open(DuckDB-Connection $connection, Str:D $table, Str :$schema --> DB::Du
         );
     }
 
-    # NOTE: `self.bless(:$handle)` silently drops the pointer 鈥?a `CPointer`
+    # NOTE: `self.bless(:$handle)` silently drops the pointer -- a `CPointer`
     # repr attribute is re-created (null) when passed through `bless`.  The
     # handle must be assigned to the attribute *after* construction.
     my $self = self.bless(:$table, :$schema);

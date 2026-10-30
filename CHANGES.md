@@ -15,6 +15,30 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.8.2 - 2026-10-29
+
+### Fixed
+
+* **Arrow's documented fallback was not actually a fallback.** On a machine without a C
+  compiler, `shim-release-fn` still returned the `dkd-arrow-release` sub: `require` succeeds
+  because `is native(&shim-library)` resolves lazily, so the failure surfaced on the first
+  *native call* -- after the array had been handed out, with no second release path left. The
+  shim module is now asked whether a library exists before it is trusted; when it does not, the
+  cached in-Raku callback takes over. Verified by making the build fail on purpose (a directory
+  where the library file belongs): `t/11` passes 17/17 on that path instead of raising.
+* **The Arrow shim build now has the concurrency hardening the VARCHAR shim got in 0.7.1.** It
+  used to link straight onto the shared file name, so two processes building at once fought
+  over it -- and on Windows a library already mapped by another process cannot be replaced at
+  all. Builds land under `libduckdb-arrow-shim-<pid>-<epoch>.<ext>` and are renamed onto the
+  shared name only when it is free or holds an older ABI; the ABI stamp is per file
+  (`<lib>.abi`) rather than one per directory. Six concurrent first builds: 6/6 pass, and the
+  cache ends up with the shared library plus at most one private one, each carrying its stamp.
+
+### Changed
+
+* Five em dashes in `Appender.rakumod` / `Connection.rakumod` comments had been mangled into
+  `鈥?` by a GBK round trip. Comments only, no behaviour.
+
 ## 0.8.1 - 2026-10-29
 
 ### Fixed

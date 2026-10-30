@@ -18,6 +18,7 @@ unit module DB::DuckDB::Arrow;
 use NativeCall;
 use DB::DuckDB::Native;
 use DB::DuckDB::Result;
+use DB::DuckDB::ArrowShim;
 
 my constant WIN = $*DISTRO.is-win;
 
@@ -52,6 +53,20 @@ sub shim-release-fn()
     return Nil if %*ENV<DB_DUCKDB_NO_ARROW_SHIM>;
     return $SHIM-RELEASE if $SHIM-PROBED;
     $SHIM-PROBED = True;
+
+    # `require` proves only that the module compiles: `is native(&shim-library)`
+    # resolves lazily, so on a box without a compiler the module loads happily
+    # and the failure is deferred to the first native call -- by which point the
+    # array is in hand and there is no second release path left.  Ask the shim
+    # module whether a library actually exists *before* promising to use it, so
+    # the fallback is a fallback and not a die.
+    my $lib = try { DB::DuckDB::ArrowShim::shim-lib() } // '';
+    unless $lib.chars {
+        note "ARROW DEBUG: no shim library; in-Raku release"
+            if %*ENV<DB_DUCKDB_ARROW_DEBUG>;
+        return $SHIM-RELEASE = Nil;
+    }
+
     $SHIM-RELEASE = try {
         my $mod = (require ::('DB::DuckDB::ArrowShim::Native'));
         my &release = $mod.WHO<&dkd-arrow-release>;

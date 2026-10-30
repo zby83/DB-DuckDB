@@ -410,9 +410,16 @@ now caches one callable per release pointer instead of building one per chunk.
 DuckDB uses a single release function for every chunk it produces, so that
 cache holds exactly one entry; the no-shim path measured +69 MB over ~1500
 releases before and +2 MB after (GC noise). It is built on demand next to the
-VARCHAR shim. `DB_DUCKDB_ARROW_SHIM` points at a prebuilt library,
-`DB_DUCKDB_NO_ARROW_SHIM=1` forces the in-Raku path, `DB_DUCKDB_ARROW_DEBUG=1`
-logs which release path is taken.
+VARCHAR shim, under a per-process name that is renamed into place only when the
+shared name is free, so several processes can build at once (same hardening the
+VARCHAR shim received in 0.7.1).
+
+`DB_DUCKDB_ARROW_SHIM` points at a prebuilt library, `DB_DUCKDB_NO_ARROW_SHIM=1`
+forces the in-Raku path, `DB_DUCKDB_ARROW_DEBUG=1` logs which release path is
+taken. When no compiler is available the driver checks that a shim library
+actually exists before trusting it -- an earlier version only `require`d the
+binding module, which compiles fine without the library and then failed on the
+first release call.
 
 A chunk fetched from the result is owned by the caller: `arrow-chunk` destroys
 it right after the conversion has copied the data into Arrow-owned buffers, so

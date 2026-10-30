@@ -41,8 +41,40 @@ sub cache-dir(--> IO::Path)
         !! $*HOME.IO.add('.local/share/DB-DuckDB');
 }
 
-sub shim-target(--> IO::Path) { cache-dir.add('libduckdb-arrow-shim' ~ native-ext()) }
-sub abi-stamp(--> IO::Path)   { cache-dir.add('libduckdb-arrow-shim.abi') }
+sub lib-file(IO::Path $dir --> IO::Path) { $dir.add('libduckdb-arrow-shim' ~ native-ext()) }
+
+#| ABI stamp belonging to one library file -- per file, not per directory: a
+#| directory can hold the old shared library (mapped by another process and
+#| therefore impossible to replace on Windows) next to fresh per-process
+#| builds, and a directory-wide stamp would then vouch for the stale one.
+sub lib-stamp(IO::Path $lib --> IO::Path) { IO::Path.new($lib.absolute ~ '.abi') }
+
+sub lib-abi(IO::Path $lib --> Str)
+{
+    my $stamp = lib-stamp($lib);
+    return '' unless $stamp.e;
+    (try { $stamp.slurp.trim }) // '';
+}
+
+#| Usable libraries in this directory, shared name first, then the per-process
+#| builds left behind when the shared name was busy.
+sub cached-libs(IO::Path $dir --> List)
+{
+    my $canon = lib-file($dir);
+    my @private = $dir.d
+        ?? quietly {
+                dir($dir).grep({
+                    .f
+                    && .basename.starts-with('libduckdb-arrow-shim-')
+                    && .basename.ends-with(native-ext)
+                }).sort({ (try { .modified.Instant } // 0) }).reverse
+            }
+        !! ();
+    my @out;
+    @out.push: $canon if $canon.e;
+    @out.append: |@private;
+    @out.List;
+}
 
 #| ABI of the entry points this driver expects; bumped together with
 #| DKD_ARROW_SHIM_ABI in the C file.
@@ -82,21 +114,28 @@ sub build-shim(--> IO::Path)
     my $src = shim-source();
     return IO::Path unless $src.defined;
 
-    my $out = shim-target();
-    my $stamp = abi-stamp();
+    my $dir = cache-dir();
 
-    if $out.e && $stamp.e {
-        my $built = try { $stamp.slurp.trim } // '';
-        return $out if $built eq SHIM-ABI.Str;
+    # A cached library counts only when *it* carries a current ABI stamp, not
+    # when some directory-wide stamp says so.
+    for cached-libs($dir) -> $lib {
+        next unless $lib.e;
+        return $lib if lib-abi($lib) eq SHIM-ABI.Str;
     }
 
-    $out.parent.mkdir unless $out.parent.e;
+    $dir.mkdir unless $dir.d;
 
     my @flags = $*DISTRO.is-win
         ?? ('-O2', '-shared')
         !! ('-fPIC', '-O2', '-shared');
 
     for compiler-candidates() -> $cc {
+        # Never link onto the shared name: on Windows another process may have
+        # it mapped, in which case the link fails with "Permission denied", and
+        # deleting it out from under that process would pull the shim away
+        # mid-run.  Build under a private name, then move it into place only
+        # when the shared name is free (or holds an older ABI).
+        my $out = $dir.add("libduckdb-arrow-shim-{$*PID}-{now.Int}" ~ native-ext());
         my @cmd = $cc, |@flags, '-o', $out.absolute, $src.absolute;
         my $ok = try {
             my $proc = run(|@cmd, :out, :err);
@@ -108,9 +147,23 @@ sub build-shim(--> IO::Path)
         } // False;
 
         if $ok && $out.e {
-            try { $stamp.spurt: SHIM-ABI.Str ~ "\n" }
-            return $out;
+            my $canon = lib-file($dir);
+            my $stale = $canon.e && lib-abi($canon) ne SHIM-ABI.Str;
+            my $final = $out;
+            if $canon.e.not || $stale {
+                my $moved = try {
+                    $canon.unlink if $stale;
+                    $out.rename($canon);
+                    $canon;
+                } // Nil;
+                $final = $moved.defined && $moved.e ?? $moved !! $out;
+            }
+
+            try { lib-stamp($final).spurt: SHIM-ABI.Str ~ "\n" }
+            return $final;
         }
+
+        try { $out.unlink }
     }
 
     note "DB::DuckDB::ArrowShim: no working C compiler found; ArrowArray "
