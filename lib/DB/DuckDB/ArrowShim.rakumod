@@ -14,6 +14,8 @@
 #| compiler is available Arrow.rakumod falls back to the in-Raku callback.
 unit module DB::DuckDB::ArrowShim;
 
+use DB::DuckDB::ShimCache;
+
 my Str  $lib-path;
 my Bool $probed = False;
 
@@ -190,4 +192,15 @@ our sub shim-lib(--> Str) is export
 
     my $out = build-shim();
     $lib-path = $out.defined && $out.e ?? $out.absolute !! '';
+
+    # Cross-version cleanup, same as the VARCHAR shim: leftovers from earlier
+    # naming schemes, dead stamps and stale per-process builds.
+    sweep(
+        cache-dir(),
+        'libduckdb-arrow-shim',
+        :abi(SHIM-ABI.Str),
+        keep => ($lib-path.chars ?? $lib-path.IO !! Nil),
+    );
+
+    $lib-path;
 }

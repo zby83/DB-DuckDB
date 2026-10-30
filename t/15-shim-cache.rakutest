@@ -1,0 +1,93 @@
+use Test;
+use DB::DuckDB::ShimCache;
+
+# Tests for the shim cache sweep (0.8.3).
+#
+# The cache directory accumulates debris every time the naming scheme changes:
+# `.bak` files from an older release, directory-wide stamps whose library is
+# gone, and per-process builds left behind when the shared name could not be
+# replaced.  All of it is rebuildable from resources/*.c, so removing it is
+# safe -- but the sweep has to stay conservative in two ways: never empty a
+# cache that still has nothing usable in it, and never touch the library the
+# caller just resolved.
+
+my $ext = $*DISTRO.is-win ?? '.dll' !! '.so';
+my $prefix = 'libduckdb-test-shim';
+
+my $root = $*TMPDIR.add("dkd-shimcache-{$*PID}-{now.Int}");
+$root.mkdir;
+
+END {
+    for $root.dir -> $f { try { $f.unlink } }
+    try { $root.rmdir }
+}
+
+sub mk(IO::Path $dir, Str $name, Str $body = 'x') { $dir.add($name).spurt($body) }
+sub stamp-of(IO::Path $lib) { IO::Path.new($lib.absolute ~ '.abi') }
+
+# ---------------------------------------------------------------- A. the lot
+my $a = $root.add('a');
+$a.mkdir;
+
+my $good = $a.add($prefix ~ $ext);
+$good.spurt('lib');
+stamp-of($good).spurt("5\n");
+
+my $backup = $a.add($prefix ~ $ext ~ '.bak');
+$backup.spurt('older build');
+
+my $orphan = $a.add($prefix ~ '.abi');
+$orphan.spurt("5\n");
+
+my $old = $a.add("$prefix-111-1000000000$ext");
+$old.spurt('lib');
+stamp-of($old).spurt("5\n");
+
+my $fresh = $a.add("$prefix-222-{now.Int}$ext");
+$fresh.spurt('lib');
+stamp-of($fresh).spurt("5\n");
+
+sweep($a, $prefix, abi => '5', keep => $good);
+
+nok $backup.e, 'a .bak from an older release is removed';
+nok $orphan.e, 'a directory-wide stamp with no library behind it is removed';
+nok $old.e, 'a per-process build older than an hour is removed';
+nok stamp-of($old).e, 'and its stamp goes with it';
+ok $fresh.e, 'a per-process build from this hour is kept';
+ok stamp-of($fresh).e, 'so is its stamp';
+ok $good.e, 'the library in use is never touched';
+ok stamp-of($good).e, 'nor its stamp';
+
+# ------------------------------------------------- B. nothing usable, no wipe
+my $b = $root.add('b');
+$b.mkdir;
+my $lonely = $b.add($prefix ~ $ext);
+$lonely.spurt('lib');
+
+sweep($b, $prefix, abi => '5');
+ok $lonely.e, 'a cache with no usable library is left alone';
+
+# A stale per-process build is also kept when it is the only thing there: it
+# may be the library some other process is about to load.
+my $b2 = $root.add('b2');
+$b2.mkdir;
+my $only-old = $b2.add("$prefix-333-1000000000$ext");
+$only-old.spurt('lib');
+stamp-of($only-old).spurt("5\n");
+
+sweep($b2, $prefix, abi => '5');
+ok $only-old.e, 'nor is a stale build removed when it is the newest thing there';
+
+# ------------------------------------------------------------ C. switch it off
+my $c = $root.add('c');
+$c.mkdir;
+my $kept-backup = $c.add($prefix ~ $ext ~ '.bak');
+$kept-backup.spurt('older build');
+
+%*ENV<DB_DUCKDB_NO_CACHE_SWEEP> = '1';
+LEAVE %*ENV<DB_DUCKDB_NO_CACHE_SWEEP>:delete;
+
+sweep($c, $prefix, abi => '5');
+ok $kept-backup.e, 'DB_DUCKDB_NO_CACHE_SWEEP leaves everything alone';
+
+done-testing;

@@ -88,8 +88,9 @@ struct return (see *Design notes*).
 `resources/duckdb-varchar-shim.c` is a self-contained C file: it does not
 include `duckdb.h` and does not link libduckdb, it only knows the byte layout of
 `duckdb_string_t`. It is compiled on first use (one `gcc -O2 -shared`) into
-`~/.local/share/DB-DuckDB` and reloaded from there afterwards; it is rebuilt
-whenever the `.c` file it came from is newer.
+`~/.local/share/DB-DuckDB` and reloaded from there afterwards; a cached library
+is reused only when the per-file stamp next to it records the ABI this driver
+expects, so a newer source or a bumped ABI means a rebuild.
 
 | variable | effect |
 |---|---|
@@ -97,10 +98,19 @@ whenever the `.c` file it came from is newer.
 | `DB_DUCKDB_SHIM_CACHE` | where the built library is cached |
 | `DB_DUCKDB_CC` / `CC` | compiler to use |
 | `DB_DUCKDB_NO_VARCHAR_SHIM=1` | never use the shim (pure Raku decoder) |
+| `DB_DUCKDB_NO_CACHE_SWEEP=1` | leave the shim cache exactly as it is |
 | `DB_DUCKDB_SHIM_TRACE` | path of a log file; the shim appends a line per step (survives a hard crash, unlike stderr) |
 
 The two paths are cross-checked in `t/04-varchar-shim.rakutest`: both digests
 of the same table have to match byte for byte.
+
+The cache directory is swept once per process, after a shim has been located:
+`.bak` files from older releases, stamps whose library is gone, per-process
+builds older than an hour, and a shared-name library with no stamp that
+predates a stamped one. Everything in that directory is rebuildable from
+`resources/`, so the sweep is safe; it still refuses to empty a cache that has
+no usable library left, and never touches the library the process resolved.
+`DB::DuckDB::ShimCache` holds the logic, `t/15-shim-cache.rakutest` pins it.
 
 ### Why the Alien dependency is pinned
 
@@ -617,6 +627,8 @@ raku -Ilib t/13-decimal-enum.rakutest   # decimal widths 4..38 incl. the 128 bit
                                         # all-fraction quirk; enum dictionaries and NULLs
 raku -Ilib t/14-parquet.rakutest        # parquet round trip, path shapes (quotes, unicode,
                                         # glob, list), options, footer metadata, partitioning
+raku -Ilib t/15-shim-cache.rakutest     # cache sweep: what is removed, what is kept,
+                                        # and that it never empties a usable cache
 ```
 
 No `prove` harness is required -- each file is a standalone `Test` script.

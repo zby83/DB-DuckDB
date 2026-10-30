@@ -15,6 +15,34 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.8.3 - 2026-10-29
+
+### Fixed
+
+* **The by-value result bridge rebuilt itself on every run.** It decided a cached build was
+  current with `$out.modified >= $src.modified`, and this Rakudo reports a *negative* Instant
+  for files written seconds ago -- so a freshly compiled bridge looked older than its own
+  source and was recompiled every single time. The cache stamp is now a content fingerprint
+  (FNV-1a over the C file, 3 KB, no dependency: `sha1` lives in Digest::SHA1, not in core), and
+  a library is reused only when its own `<lib>.abi` stamp records that fingerprint.
+* **The bridge build had the same concurrency hole the other two shims had.** It linked
+  straight onto the shared name; two processes building at once fought over it, and a library
+  mapped by another process cannot be replaced at all. Builds now land under
+  `libduckdb-result-shim-<pid>-<epoch>.<ext>` and are renamed into place only when the shared
+  name is free or holds an older fingerprint. Six concurrent first builds on Linux: 6/6 pass.
+
+### Added
+
+* **`DB::DuckDB::ShimCache`**, a sweep for cache debris that has accumulated across the three
+  naming schemes this project has been through: `.bak` files, stamps whose library is gone
+  (including the old directory-wide `libduckdb-x-shim.abi`), per-process builds older than an
+  hour, and a shared-name library with no stamp that predates a stamped one. It refuses to
+  empty a cache that has no usable library left, never touches the library the process just
+  resolved, and can be switched off with `DB_DUCKDB_NO_CACHE_SWEEP=1`.
+  Real cache before: 8 files, 4 of them dead. After one query: 4 files, all live.
+* `t/15-shim-cache.rakutest` (11 assertions) pins what is removed, what is kept, and the two
+  conservative cases.
+
 ## 0.8.2 - 2026-10-29
 
 ### Fixed

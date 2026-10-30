@@ -10,19 +10,21 @@
 > 并补 `DB_DUCKDB_NO_ARROW_SHIM=1`。
 > **0.8.2 补记**：§8.4 又补两处——无编译器时「回落」原本会抛异常（已在调用前探测库）、
 > Arrow shim 构建补齐并发加固（私有名 + per-file ABI 戳）；另清 5 处注释乱码。
+> **0.8.3 补记**：§8.5 的缓存卫生做成 `DB::DuckDB::ShimCache` 统一清理（实测 8 个文件 → 4 个全活）；
+> Bridge 的两处同类问题一并修掉——mtime 判断换成 FNV-1a 内容指纹、构建加并发加固。
 
 ---
 
 ## 0. 三十秒版本
 
 一个 Raku 的 DuckDB 驱动（NativeCall 绑定 libduckdb 2.x，实现 `DB` role）。
-当前 0.8.2 的状态：**读取路径的性能改造已收尾**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
+当前 0.8.3 的状态：**读取路径的性能改造已收尾**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
 都有 C 通道从原生载荷直接渲染；Parquet 读写已在 0.8.0 接上（走 SQL 层，见 §8.1）；
-Arrow 无 shim 路径的释放泄漏在 0.8.1 修掉（§8.4）。
+Arrow 无 shim 路径的释放泄漏在 0.8.1 修掉（§8.4）；三个 shim 的构建与缓存卫生在 0.8.2/0.8.3 统一（§8.5）。
 
-- 14 个测试文件（405 个断言），Windows 与 WSL Ubuntu 双平台全绿
+- 15 个测试文件（416 个断言），Windows 与 WSL Ubuntu 双平台全绿
 - 无 C 编译器时全线回落到纯 Raku，功能不变、只是慢
-- 遗留：VARCHAR 批量造 Str（判定线未达，§8.2）；shim 缓存清理（§8.5）
+- 遗留：VARCHAR 批量造 Str（判定线未达，§8.2）
 
 ---
 
@@ -64,6 +66,7 @@ lib/DB/DuckDB/Statement.rakumod    占位符绑定（? 与 $name；DuckDB 不支
 lib/DB/DuckDB/Result.rakumod       结果读取总调度：解码路径选择、shim 探测、纯 Raku 回落
 lib/DB/DuckDB/Decoder.rakumod      逐值通用解码器（所有回落路径的终点）
 lib/DB/DuckDB/Parquet.rakumod      Parquet 读写的 SQL 构造：路径绑定、字面量/标识符转义、选项白名单
+lib/DB/DuckDB/ShimCache.rakumod    三个 shim 共用的缓存清理（.bak / 孤儿戳 / 过期私有构建）
 lib/DB/DuckDB/Chunk.rakumod        chunk 包装、生命周期
 lib/DB/DuckDB/ColumnView.rakumod   零装箱列视图（0.6.8 起是真惰性）
 lib/DB/DuckDB/Appender.rakumod     批量写入
@@ -249,10 +252,18 @@ stub，且 VM 不回收**。实测：release 指针在所有 chunk 上是同一�
    `libduckdb-arrow-shim-<pid>-<epoch>.<ext>`，共享名空闲时才 rename；ABI 戳改成 per-file
    （`<lib>.abi`）而非目录级。6 进程并发首建 6/6 通过。
 
-### 8.5 shim 缓存目录清理
-`~/.local/share/DB-DuckDB`（或 `DB_DUCKDB_SHIM_CACHE`）会留下历史 ABI 的
-`libduckdb-varchar-shim.dll` / `.so` 与旧的 `libduckdb-varchar-shim.dll.bak`。
-无 `.abi` 戳的库会被自动跳过，不影响功能；想清理可手工删，或等 1 小时后自动 trim。
+### 8.5 shim 缓存目录清理 —— 0.8.3 已系统解决
+三个 shim 各自经历过命名方案变更，缓存目录里会积累再也没人读的文件：`.bak`、库已消失的
+戳（含旧的目录级 `libduckdb-x-shim.abi`）、共享名被占用时留下的私有名构建。
+
+现在统一由 `DB::DuckDB::ShimCache::sweep` 在每个进程解析到 shim 后清一次，三条保守规则：
+**有可用库才清**（不会把缓存清空）、**不碰当前解析到的库**、可 `DB_DUCKDB_NO_CACHE_SWEEP=1` 关闭。
+实测真实缓存 8 个文件（4 个是死的）→ 一次查询后 4 个，全部在用。`t/15-shim-cache.rakutest` 覆盖。
+
+顺带修掉 Bridge 的两处同类问题（它此前是三个 shim 里唯一没加固过的）：
+- **用 mtime 判断缓存是否新鲜** → 这个 Rakudo 对刚写入的文件返回负 Instant，导致桥接库
+  **每次运行都重编译**。改成 C 源内容的 FNV-1a 指纹（`sha1` 不在核心，属 Digest::SHA1）。
+- **直接链接到共享名** → 改成私有名 + rename，6 进程并发首建 6/6 通过。
 
 ---
 
@@ -308,6 +319,7 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 - [x] Parquet 直读写 —— 0.8.0
 - [x] Arrow 无 shim 释放泄漏 —— 0.8.1
 - [x] Arrow 无编译器回落失效 + shim 并发加固 —— 0.8.2
+- [x] shim 缓存清理 + Bridge 的 mtime/并发加固 —— 0.8.3
 - [x] README 两处过时描述（§8.3）—— 0.7.2
 - [x] `stamp-file` / `abi-stamp` 死代码清理 —— 0.7.2
 

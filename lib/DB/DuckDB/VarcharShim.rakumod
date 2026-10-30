@@ -12,6 +12,8 @@
 #| pure Raku decoder.
 unit module DB::DuckDB::VarcharShim;
 
+use DB::DuckDB::ShimCache;
+
 my Str  $lib-path;
 my Bool $probed = False;
 
@@ -284,6 +286,18 @@ our sub shim-lib(--> Str) is export
 
     my $out = build-shim();
     $lib-path = $out.defined && $out.e ?? $out.absolute !! '';
+
+    # Cross-version cleanup: `.bak` files, stamps whose library is gone, and
+    # builds left behind by a previous naming scheme.  Best-effort and skipped
+    # entirely when the cache is not ours to tidy.
+    sweep(
+        cache-dir(),
+        'libduckdb-varchar-shim',
+        :abi(SHIM-ABI.Str),
+        keep => ($lib-path.chars ?? $lib-path.IO !! Nil),
+    );
+
+    $lib-path;
 }
 
 #| True when the shim compiled (or was supplied) and can be loaded.
