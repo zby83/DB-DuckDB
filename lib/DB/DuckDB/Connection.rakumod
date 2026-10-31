@@ -106,11 +106,15 @@ class DB::DuckDB::Connection does DB::Connection
         $DB::DuckDB::Decoder::TIMESTAMP-TZ-OFFSET = $sign * ($hours * 3600 + $mins * 60);
     }
 
+    #| True while the connection handle is still usable; `free` (or the
+    #| driver's `close`) makes it False.
     method ping(--> Bool)
     {
         !$!closed && so $!handle.Bool;
     }
 
+    #| Release the connection handle. Repeat calls are no-ops; the database
+    #| itself is owned by the driver and stays open.
     method free(--> Nil)
     {
         return if $!closed;
@@ -121,6 +125,8 @@ class DB::DuckDB::Connection does DB::Connection
         duckdb-disconnect($!handle) if $!handle.Bool;
     }
 
+    #| Prepare `$query` without adding it to the statement cache.  Use it for
+    #| one-off SQL whose text would only evict the hot entries.
     method prepare-nocache(Str:D $query --> DB::DuckDB::Statement)
     {
         die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;

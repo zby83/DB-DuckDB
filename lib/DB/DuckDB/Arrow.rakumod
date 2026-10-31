@@ -146,8 +146,11 @@ class Column is export {
 
     submethod BUILD(:$!arr!, :$!addr!) { }
 
+    #| Element count of this child array.
     method length(--> Int)     { $!arr.length.Int }
+    #| Number of null slots, straight from the ArrowArray struct.
     method null-count(--> Int) { $!arr.null-count.Int }
+    #| Number of nested child arrays (0 for a primitive column).
     method n-children(--> Int) { $!arr.n-children.Int }
 
     #| Raw buffer pointer, or a null Pointer when the slot is absent
@@ -160,6 +163,7 @@ class Column is export {
         nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $j))[0] // Pointer;
     }
 
+    #| The child arrays as `Column` objects, in Arrow order.
     method children(--> List)
     {
         my $base = $!arr.children;
@@ -188,8 +192,12 @@ class Column is export {
         @out.List;
     }
 
+    #| Buffer 1 as a List of int, for the integer types.
     method ints(--> List)  { self!typed(nativecast(CArray[int64], self.buffer(1)), self.length, -> $v { $v }) }
+    #| Buffer 1 as a List of Num, for FLOAT / DOUBLE.
     method nums(--> List)  { self!typed(nativecast(CArray[num64], self.buffer(1)), self.length, -> $v { $v }) }
+    #| Buffer 1 as a List of int, for the 32 bit integer types (DATE and
+    #| friends), where `ints` would read past the element.
     method int32s(--> List) { self!typed(nativecast(CArray[int32], self.buffer(1)), self.length, -> $v { $v }) }
 
     #| Bit-packed booleans; bit i of byte (i +> 3).
@@ -236,12 +244,15 @@ class Chunk is export {
 
     submethod BUILD(:$!root!, :$!addr!, :$!holder) { }
 
+    #| Rows in the chunk.
     method length(--> Int) { $!root.length.Int }
+    #| Number of columns, i.e. children of the root struct array.
     method columns(--> Int) { $!root.n-children.Int }
 
     #| Address of the root ArrowArray struct (for low-level callers).
     method addr(--> Pointer) { $!addr }
 
+    #| Column `$i` as a `Column` view; dies when the index is out of range.
     method column(int $i --> Column)
     {
         die "column $i out of range (0..{$!root.n-children - 1})"

@@ -576,20 +576,43 @@ Parquet file costs what reading the equivalent table costs, within noise.
 
 ## Environment switches
 
+Every switch is read once per process (or per call, where noted) and is a plain
+environment variable — no config file. `=1` means "any non-empty value".
+
+**Output shape**
+
 | variable | effect |
 |---|---|
 | `DB_DUCKDB_DEGREE` | default worker count for `column-arrays(:parallel)` |
+| `DB_DUCKDB_NO_COLUMN_PARALLEL=1` | make the *default* for `column-arrays` single-threaded; per-call `:parallel` still wins |
 | `DB_DUCKDB_NO_PREFETCH=1` | one chunk at a time in `chunks`, no prefetch worker |
 | `DB_DUCKDB_NO_COLUMN_VIEW=1` | `column-views` falls back to plain `column-arrays` (decodes eagerly, holds nothing) |
-| `DB_DUCKDB_ARROW_DEBUG=1` | log which Arrow release path is taken |
+
+**C decoding shims** (all of them fall back to the pure Raku path, which is slower but
+tested against DuckDB's own textual rendering)
+
+| variable | effect |
+|---|---|
+| `DB_DUCKDB_NO_VARCHAR_SHIM=1` | no C shim at all, pure Raku `VARCHAR` decoder |
+| `DB_DUCKDB_NO_VARCHAR_JOIN=1` | per-value `VARCHAR` decoding, no join buffer |
+| `DB_DUCKDB_NO_TEMPORAL_SHIM=1` | render `DATE` / `TIME` / `TIMESTAMP*` in Raku instead of the C renderer |
+| `DB_DUCKDB_NO_DECIMAL_SHIM=1` | render `DECIMAL` in Raku instead of the C renderer |
+| `DB_DUCKDB_NO_TEXT_WHOLE=1` | `TextColumn.to-list` back to the per-row ASCII path instead of the whole-window decode |
+
+**Libraries and build**
+
+| variable | effect |
+|---|---|
+| `DB_DUCKDB_LIB` | path of the libduckdb to load |
+| `DB_DUCKDB_SHIM` | path of a prebuilt `VARCHAR` bridge library, skips the build |
 | `DB_DUCKDB_ARROW_SHIM` | path of a prebuilt Arrow release shim |
 | `DB_DUCKDB_NO_ARROW_SHIM=1` | never build or use the Arrow shim; release through the cached in-Raku callback |
-| `DB_DUCKDB_LIB` | path of the libduckdb to load |
-| `DB_DUCKDB_NO_VARCHAR_JOIN=1` | per-value `VARCHAR` decoding, no join buffer |
-| `DB_DUCKDB_NO_VARCHAR_SHIM=1` | no C shim at all, pure Raku decoder |
-
-The shim build variables (`DB_DUCKDB_VARCHAR_SHIM`, `DB_DUCKDB_SHIM_CACHE`,
-`DB_DUCKDB_CC`, `DB_DUCKDB_SHIM_TRACE`) are listed under *The VARCHAR shim*.
+| `DB_DUCKDB_ARROW_DEBUG=1` | log which Arrow release path is taken |
+| `DB_DUCKDB_VARCHAR_SHIM` | path of the compiled `VARCHAR` shim to reuse |
+| `DB_DUCKDB_SHIM_CACHE` | directory holding built shims (default: under the dist cache) |
+| `DB_DUCKDB_NO_CACHE_SWEEP=1` | never delete stale shim libraries from the cache |
+| `DB_DUCKDB_CC` | compiler to build the shims with, when `cc` / `gcc` / `clang` is not it |
+| `DB_DUCKDB_SHIM_TRACE=1` | log shim build decisions (`VARCHAR` shim section) |
 
 ## Type mapping (DuckDB → Raku)
 
@@ -713,9 +736,26 @@ raku -Ilib t/14-parquet.rakutest        # parquet round trip, path shapes (quote
                                         # glob, list), options, footer metadata, partitioning
 raku -Ilib t/15-shim-cache.rakutest     # cache sweep: what is removed, what is kept,
                                         # and that it never empties a usable cache
+raku -Ilib t/16-text-column.rakutest    # the zero-copy text column: byte buffer, offsets,
+                                        # slice windows, whole-window decode, NULLs
 ```
 
-No `prove` harness is required -- each file is a standalone `Test` script.
+16 files, 526 top-level assertions (623 counting subtests), green on Rakudo 2026.09,
+Windows 11 and WSL Ubuntu.
+
+No `prove` harness is required -- each file is a standalone `Test` script. To run the whole
+gate in one go and get a verdict:
+
+```sh
+pwsh -File tools/release-check.ps1          # all 16, per-file ok / not ok, PASS or FAIL
+pwsh -File tools/release-check.ps1 -Filter 16-text   # one file
+```
+
+A runnable five-line tour lives in `examples/quickstart.raku`:
+
+```sh
+raku -Ilib examples/quickstart.raku
+```
 
 ## License
 

@@ -459,7 +459,8 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
   `api` 与发行版本解耦，只有破 `DB` role 契约时才升（1.x 期间保持 `"1"`）。公开面与内部面的边界见 README *Stability*。
 - **每次发布**：`META6.json` 版本 + `CHANGES.md` 新段（Fixed / Changed / Added，附实测数字）。
 - **提交风格**：`<area>: <what> (<version>)`，例如 `Render DECIMAL in C and decode ENUM by dictionary (0.7.0)`。
-- **必跑门槛**：16 个测试全绿 + Windows 与 WSL 双平台（Linux 首次安装容易漏，0.7.1 就是漏在这里）。
+- **必跑门槛**：16 个测试全绿（`pwsh -File tools/release-check.ps1` 一次跑完并给 PASS/FAIL，526 顶层断言 /
+  623 含子测试）+ Windows 与 WSL 双平台 `zef install`（Linux 首次安装容易漏，0.7.1 就是漏在这里）。
 - **新增 shim 通道清单**：C 函数 → `SHIM-ABI` +1 → `Result` 探测条件 → digest 三路径比对（C / 纯 Raku / 无 shim）→ 更新 README 的 *Design notes* 与 *Type mapping*。
 
 ---

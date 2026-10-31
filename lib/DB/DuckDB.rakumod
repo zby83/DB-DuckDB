@@ -67,6 +67,16 @@ class DB::DuckDB does DB
     # one connection of its own and routes every statement through it.
     has DB::DuckDB::Connection $!session;
 
+    #| Open another connection on the same database handle.  The database (and
+    #| therefore every temp table and `SET` issued on the session connection)
+    #| is shared; only the connection handle is new.
+    #|
+    #| `:finish` closes the new connection before returning it, which is only
+    #| useful to prove the handle can be created - the driver keeps its own
+    #| session connection for statements and drops it in `close`.
+    #|
+    #|     my $conn = $db.connect;
+    #|     $conn.query('SELECT 42').row;
     method connect(Bool :$finish --> DB::DuckDB::Connection)
     {
         self!open-database unless $!opened;

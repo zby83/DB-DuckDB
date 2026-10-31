@@ -731,6 +731,7 @@ class DB::DuckDB::Result does DB::Result
         @!column-types = (duckdb-column-type($!raw, $_) for ^$!columns).List;
     }
 
+    #| Column names in result order; empty once the result is released.
     method names()
     {
         return () unless $!alive;
@@ -913,6 +914,8 @@ class DB::DuckDB::Result does DB::Result
         $!chunk-size > 0 || self!next-chunk;
     }
 
+    #| The next row as a List, or an empty List at the end (also empty for a
+    #| statement that produced no result set).  This is what the `DB` role calls.
     method row()
     {
         return () unless $!alive;
@@ -1384,6 +1387,8 @@ class DB::DuckDB::Result does DB::Result
         }
     }
 
+    #| Every remaining value of column `$idx` as one Array, skipping the rows
+    #| already consumed by `.row` / `.array`.  Dies on an out of range index.
     method column(Int $idx --> Array)
     {
         die "column index $idx out of range" if $idx < 0 || $idx >= $!columns;

@@ -401,6 +401,7 @@ method slice(Int $from, Int $count? --> DB::DuckDB::TextColumn)
 #| than a column built from a result of its own.
 method is-slice(--> Bool) { $!row0 != 0 }
 
+#| One line: type, row count, whether it is a slice, and the payload size.
 method gist(--> Str)
 {
     my $what = $!row0 == 0 ?? "rows" !! "rows @ {$!row0}+";

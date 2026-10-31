@@ -264,8 +264,10 @@ class DB::DuckDB::ColumnView
         );
     }
 
+    #| True when the column is FLOAT or DOUBLE, i.e. when `.at` hands back Num.
     method is-float(--> Bool) { FLOATS{$!tid} }
 
+    #| True when the column is one of the unsigned integer types.
     method is-unsigned(--> Bool) { UNSIGNED{$!tid} }
 
     #| A byte oriented view of a VARCHAR or BLOB column: one payload buffer
@@ -726,8 +728,10 @@ class DB::DuckDB::ColumnView
     #| FLOAT/DOUBLE and for DECIMAL (already scaled).
     method sum(--> Mu) { self!agg('sum') }
 
+    #| Smallest non-NULL value, in the same type as `.sum`.
     method min(--> Mu) { self!agg('min') }
 
+    #| Largest non-NULL value, in the same type as `.sum`.
     method max(--> Mu) { self!agg('max') }
 
     #| Number of non-NULL values in the column.
@@ -755,6 +759,7 @@ class DB::DuckDB::ColumnView
         $count;
     }
 
+    #| `.sum` divided by `.count`; undefined for an all-NULL column.
     method mean(--> Mu)
     {
         my Int $count = self.count;
