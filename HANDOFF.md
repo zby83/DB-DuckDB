@@ -466,6 +466,7 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 - [x] Arrow 无 shim 释放泄漏 —— 0.8.1
 - [x] Arrow 无编译器回落失效 + shim 并发加固 —— 0.8.2
 - [x] shim 缓存清理 + Bridge 的 mtime/并发加固 —— 0.8.3
+- [x] `TextColumn.slice` 零拷贝视图 + 批内重复键折叠 + `column-arrays` 默认并行 —— 0.9.2
 - [x] 零拷贝文本列 `TextColumn` + shim ABI 6 —— 0.9.0
 - [x] 标签 `v0.9.0`（annotated）已推 origin
 - [x] README 两处过时描述（§8.3）—— 0.7.2
@@ -476,6 +477,8 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 ## 12. 提交历史（近 18 条）
 
 ```
+85ad33f feat: slice TextColumn without copying, fold duplicate keys in staged batches, decode columns in parallel by default (0.9.2)
+d2c8a7c 0.9.1: typed temporal reads, windowed to-list, staged ON CONFLICT batches
 1f97c25 Add DB::DuckDB::TextColumn for zero-copy VARCHAR/BLOB export
 e0b1670 fix: fingerprint the bridge build and sweep the shim cache (0.8.3)
 46ad0a7 fix: make the Arrow fallback real and harden the shim build (0.8.2)
