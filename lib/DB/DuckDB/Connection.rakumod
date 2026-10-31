@@ -30,6 +30,10 @@ class DB::DuckDB::Connection does DB::Connection
     # a positional INSERT really is in table order.
     has %!table-columns;
 
+    # Counter behind the names of the TEMP staging tables `execute-many`
+    # creates for ON CONFLICT batches; only has to be unique per connection.
+    has Int $!stage-seq = 0;
+
     submethod TWEAK(--> Nil)
     {
         try self.sync-time-zone-offset;
@@ -404,7 +408,8 @@ class DB::DuckDB::Connection does DB::Connection
     {
         my $pattern = rx:i{ ^ \s* insert \s+ into \s+ (<-[\s(]>+) \s*
                             [ \( (<-[()]>*) \) ]? \s*
-                            values \s* \( \s* \? \s* [ \, \s* \? \s* ]* \) \s* \;? \s* $ };
+                            values \s* \( \s* \? \s* [ \, \s* \? \s* ]* \) \s*
+                            [ on \s+ conflict \s+ (<-[;]>*) ]? \s* \;? \s* $ };
         my $m = $sql.match($pattern) orelse return Hash;
 
         my $table = $m[0].Str.subst(/^ '"' | '"' $/, '', :g);
@@ -413,6 +418,7 @@ class DB::DuckDB::Connection does DB::Connection
 
         my $spec = $m[1];
         my @order;
+        my @cols;    # statement order, i.e. the order `@params` rows arrive in
 
         if $spec.defined && $spec.Str.trim.chars {
             my @given = $spec.Str.split(',').map({
@@ -434,11 +440,19 @@ class DB::DuckDB::Connection does DB::Connection
                 @order.push(%pos{$col});
             }
             return Hash unless @order.sort.List eqv (^@order.elems).List;
+
+            @cols = @given;
         }
         else {
             return Hash unless $width == @table-cols.elems;
             @order = (^@table-cols.elems).List;
+            @cols = @table-cols;
         }
+
+        # A trailing ON CONFLICT clause means the appender cannot serve the
+        # batch, but `execute-many` can still stage it; `tail` carries the
+        # clause verbatim so the bulk replay behaves like the original.
+        my $tail = $m[2].defined ?? ('on conflict ' ~ $m[2].Str.trim) !! '';
 
         # NOTE: an explicit `return` matters here -- a bare trailing
         # `{ ... }` is parsed as a Block, not as a Hash, and the caller would
@@ -446,8 +460,103 @@ class DB::DuckDB::Connection does DB::Connection
         my %plan =
             :$table,
             :order(@order.List),
+            :cols(@cols.List),
+            :$tail,
             :identity(@order.List eqv (^@order.elems).List);
         return %plan;
+    }
+
+    # Below this many rows the prepared statement wins: staging costs a
+    # CREATE TEMP TABLE plus a DROP before the first row is even loaded.
+    my constant STAGING-MIN-ROWS = 32;
+
+    #| Describe how an ON CONFLICT batch can be served by the staging table.
+    #| Returns an empty Hash when the batch has to stay on the
+    #| prepared-statement path.
+    method !staging-plan(Hash $plan, @rows --> Hash)
+    {
+        return Hash unless $plan.defined && $plan.elems;
+
+        my $tail = $plan<tail>;
+        return Hash unless $tail.chars;
+
+        # DO NOTHING is commutative: skipping a row gives the same result
+        # whether the rows are applied one by one or all at once, so any
+        # batch qualifies -- including one with duplicate keys inside it.
+        return $plan if $tail ~~ m:i{ ^ on \s+ conflict <|w> <-[;]>*? do \s+ nothing \s* $ };
+
+        # DO UPDATE is applied once per key by the bulk INSERT ... SELECT but
+        # once per *row* by the prepared path.  Both agree only while the
+        # batch holds no duplicate key, and only an explicit conflict target
+        # says which columns form that key -- `ON CONSTRAINT` names a
+        # constraint we would have to look up, so it stays on the slow path.
+        my $m = $tail.match(rx:i{ ^ on \s+ conflict \s* \( (<-[()]>+) \) \s+ do \s+ update <|w> });
+        return Hash unless $m;
+
+        my @keys = $m[0].Str.split(',').map({
+            .trim.subst(/^ '"' | '"' $/, '', :g)
+        }).List;
+        return Hash unless @keys.elems;
+
+        my %pos;
+        my $i = 0;
+        %pos{$_} = $i++ for $plan<cols>.List;
+
+        my @idx;
+        for @keys -> $key {
+            return Hash unless %pos{$key}:exists;
+            @idx.push(%pos{$key});
+        }
+
+        my %seen;
+        for @rows -> $row {
+            my @vals = row-values($row);
+            # `.raku` keeps 1 and '1' apart; stringifying would not.
+            my $key = @idx.map({ @vals[$_] }).raku;
+            return Hash if %seen{$key}++;
+        }
+
+        return $plan;
+    }
+
+    #| Load `@rows` into a TEMP table through the appender, then apply them
+    #| with a single INSERT ... SELECT that replays the statement's ON
+    #| CONFLICT clause -- two round-trips instead of one prepared execution
+    #| per row (a 100k-row upsert batch drops from minutes to under a second).
+    method !rows-via-staging(Hash $plan, @rows --> Int)
+    {
+        my $table = $plan<table>;
+        my @table-cols = self.table-columns($table);
+        my $width = $plan<cols>.elems;
+        return 0 unless @table-cols.elems;
+
+        my $name = '__db_duckdb_stage_' ~ (++$!stage-seq);
+        my $cols = @table-cols.map({ '"' ~ .subst('"', '""', :g) ~ '"' }).join(', ');
+        my $tail = $plan<tail>;
+
+        # CTAS copies the exact column types the appender needs while
+        # dropping the target's constraints; `limit 0` keeps the copy empty.
+        self.execute("create temp table {$name} as select {$cols} from {$table} limit 0");
+        LEAVE { try self.execute("drop table if exists {$name}") }
+
+        # `execute-many` hands a bare table name to the appender and DuckDB
+        # resolves it against the `temp` schema -- passing `:schema<temp>`
+        # here instead fails with 'Table ""."temp".x could not be found'.
+        my $ap;
+        try { $ap = self.appender($name) }
+
+        # No appender means no staging: rebuild the caller's own statement
+        # (same column order, same width) and run it row by row.
+        return self!rows-via-statement(
+                    "insert into {$table} (" ~ $plan<cols>.List.join(', ')
+                    ~ ') values (' ~ ('?' xx $width).join(', ') ~ ") {$tail}",
+                    @rows)
+                unless $ap.defined;
+
+        self!append-rows-via-appender($ap, @rows,
+            $plan<identity> ?? () !! $plan<order>.List);
+
+        self.execute("insert into {$table} ({$cols}) select {$cols} from {$name} {$tail}");
     }
 
     #| Insert many rows through DuckDB's appender (falls back to a prepared
@@ -483,9 +592,14 @@ class DB::DuckDB::Connection does DB::Connection
 
     #| Run the same single-row INSERT once per parameter set.  When the
     #| statement is a plain `INSERT INTO t [(cols)] VALUES (?...)` the batch
-    #| is routed through the appender (identical rows, no SQL parsing);
-    #| anything else (ON CONFLICT, RETURNING, expressions, sub-selects) is
-    #| executed through one prepared statement inside a transaction.
+    #| is routed through the appender (identical rows, no SQL parsing).
+    #| A batch that carries an `ON CONFLICT` clause cannot use the appender
+    #| on its own, so it is staged instead: the rows are loaded into a TEMP
+    #| table by the appender and replayed with one `INSERT ... SELECT` that
+    #| keeps the clause (`DO NOTHING` always, `DO UPDATE` when the batch has
+    #| no duplicate key).  Anything left -- RETURNING, expressions, sub-selects,
+    #| partial column lists -- runs through one prepared statement per row
+    #| inside a transaction.
     #|
     #|     $conn.execute-many('insert into t values (?, ?)', ((1, 'a'), (2, 'b')));
     method execute-many(Str:D $sql, @params, Bool :$transaction = True --> Int)
@@ -498,12 +612,19 @@ class DB::DuckDB::Connection does DB::Connection
         # that to a `%`-sigiled variable blows up on the first lookup.
         my $plan = self!insert-plan($sql, row-width(@params[0]));
 
+        # Only pay for a staging table once the batch is big enough to outrun
+        # the per-row prepared statement.
+        my $stage = $plan.defined && $plan.elems && $plan<tail>.chars
+                        && @params.elems >= STAGING-MIN-ROWS
+                    ?? self!staging-plan($plan, @params)
+                    !! Hash;
+
         # As in `insert-rows`, the appender is opened by the transaction body:
         # opening it earlier would leave the batch without a transaction.
         # No `return` here either -- it would escape the method and skip the
         # COMMIT.
         my $run = -> {
-            my $appender-safe = $plan.defined && $plan.elems;
+            my $appender-safe = $plan.defined && $plan.elems && !$plan<tail>.chars;
             my $ap = $appender-safe ?? self!try-appender($plan<table>) !! Any;
 
             if $ap.defined {
@@ -515,6 +636,9 @@ class DB::DuckDB::Connection does DB::Connection
                 $plan<identity>
                     ?? self!append-rows-via-appender($ap, @params)
                     !! self!append-rows-via-appender($ap, @params, @order);
+            }
+            elsif $stage.defined && $stage.elems {
+                self!rows-via-staging($stage, @params);
             }
             else {
                 self!rows-via-statement($sql, @params);

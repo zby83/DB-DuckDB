@@ -293,6 +293,72 @@ my sub push-days(@dst, $a, Pointer $validity, uint64 $size --> Nil)
     push-rendered(@dst, $a, $validity, $size, &day-text);
 }
 
+# --- temporal as Raku values (:typed) -----------------------------------
+# The renderers above exist to produce the same text DuckDB would.  The
+# typed path is the opposite trade: the caller wants a value it can do date
+# arithmetic with, so the integer payload is turned straight into a Date or
+# a DateTime -- formatting the string first and parsing it back would pay
+# both costs.
+
+#| Floored division: `div` truncates towards zero, which puts pre-1970
+#| timestamps in the wrong second and makes the fractional part negative.
+my sub floor-div(Int $a, Int $b --> Int) { ($a - $a % $b) div $b; }
+
+my sub push-date-typed(@dst, $a, Pointer $validity, uint64 $size --> Nil)
+{
+    push-rendered(@dst, $a, $validity, $size,
+                  -> Int $days { Date.new(1970, 1, 1).later(days => $days) });
+}
+
+#| TIMESTAMP_* as a UTC `DateTime`.  A DuckDB TIMESTAMP carries no zone, so
+#| the wall clock it stores is handed over as-is and UTC is the only label
+#| that does not silently shift it; sub-second digits survive as a Rat.
+my sub push-stamps-typed(@dst, $a, Pointer $validity, uint64 $size,
+                         Int $per-sec --> Nil)
+{
+    push-rendered(@dst, $a, $validity, $size,
+                  -> Int $v {
+                      my Int $secs = floor-div($v, $per-sec);
+                      my Int $frac = $v - $secs * $per-sec;
+                      $frac == 0
+                          ?? DateTime.new($secs, timezone => 0)
+                          !! DateTime.new($secs + $frac / $per-sec)
+                  });
+}
+
+#| Fill a DATE / TIMESTAMP column with Raku values.  TIME has no value type
+#| to map to (a Duration cannot say "24:00:00" without picking a day), and
+#| the TZ variants never reach here, so both keep their text form.
+my sub push-temporal-typed(@dst, Pointer $data, Pointer $validity,
+                           uint64 $size, UInt $kind --> Nil)
+{
+    given $kind {
+        when TEMPORAL-DATE {
+            push-date-typed(@dst, nativecast(CArray[int32], $data),
+                            $validity, $size);
+        }
+        when TEMPORAL-TS-US {
+            push-stamps-typed(@dst, nativecast(CArray[int64], $data),
+                              $validity, $size, 1_000_000);
+        }
+        when TEMPORAL-TS-S {
+            push-stamps-typed(@dst, nativecast(CArray[int64], $data),
+                              $validity, $size, 1);
+        }
+        when TEMPORAL-TS-MS {
+            push-stamps-typed(@dst, nativecast(CArray[int64], $data),
+                              $validity, $size, 1_000);
+        }
+        when TEMPORAL-TS-NS {
+            push-stamps-typed(@dst, nativecast(CArray[int64], $data),
+                              $validity, $size, 1_000_000_000);
+        }
+        default {
+            die "push-temporal-typed called for temporal kind $kind";
+        }
+    }
+}
+
 #| Fill a DATE / TIMESTAMP / TIME column.
 #|
 #| The C shim renders the whole chunk in one call and the caller splits the
@@ -870,6 +936,22 @@ class DB::DuckDB::Result does DB::Result
     }
 
     # --- column oriented reading ------------------------------------------
+    #| The `:typed` counterpart of !decode-into.  Returns False for every
+    #| type it has no lossless Raku mapping for, so the caller falls back to
+    #| the normal (text) path: TIME has no value type, the TZ variants are
+    #| session-zone dependant, and DECIMAL/ENUM/UUID keep their text form.
+    method !decode-into-typed(@dst, Pointer $data, int32 $tid,
+                              Pointer $validity, uint64 $size --> Bool)
+    {
+        with temporal-kind($tid) -> $kind {
+            return False
+                if $kind == TEMPORAL-TIME-US || $kind == TEMPORAL-TIME-NS;
+            push-temporal-typed(@dst, $data, $validity, $size, $kind);
+            return True;
+        }
+        False;
+    }
+
     #| Append a whole integer/float/boolean/decimal vector to @dst in one typed
     #| loop.  NULLs are handled in place from the validity bitmap, so a column
     #| is never dropped back to the per-value decoder merely because it holds
@@ -1024,9 +1106,15 @@ class DB::DuckDB::Result does DB::Result
     #| Bridge for DB::DuckDB::ColumnView's lazy path: decode one chunk's
     #| column into @dst.  Kept public because the view lives in another
     #| module and cannot reach the private helper.
-    method decode-column-into(@dst, $chunk, Int $col, uint64 $size --> Nil)
+    #|
+    #| `:typed` asks for Raku values instead of text where a lossless
+    #| mapping exists (DATE -> Date, TIMESTAMP* -> DateTime).  It is a
+    #| request, not a guarantee: types without such a mapping keep the
+    #| value `column()` would give.
+    method decode-column-into(@dst, $chunk, Int $col, uint64 $size,
+                              Bool :$typed = False --> Nil)
     {
-        self!append-column-of($chunk, @dst, $col, $size);
+        self!append-column-of($chunk, @dst, $col, $size, Mu, :$typed);
     }
 
     #| The body of append-column, parameterised by the chunk handle so a
@@ -1035,7 +1123,7 @@ class DB::DuckDB::Result does DB::Result
     #| is the one the cached decoders were built for; otherwise one is built
     #| on demand for this vector (only slow-path types need it).
     method !append-column-of($chunk, @dst, Int $col, uint64 $size,
-                             Mu $decoder = Mu --> Nil)
+                             Mu $decoder = Mu, Bool :$typed = False --> Nil)
     {
         return if $size == 0;
 
@@ -1048,6 +1136,13 @@ class DB::DuckDB::Result does DB::Result
         my int32 $tid = duckdb-get-type-id($lt);
         my Pointer $data     = duckdb-vector-get-data($vec);
         my Pointer $validity = duckdb-vector-get-validity($vec);
+
+        # Typed first: DATE and TIMESTAMP are rendered from the same payload
+        # either way, and only this path skips formatting it to text.
+        if $typed
+           && self!decode-into-typed(@dst, $data, $tid, $validity, $size) {
+            return;
+        }
 
         my Bool $done = self!decode-into(@dst, $data, $tid, $validity, $size, $lt);
 

@@ -2,7 +2,7 @@
 use lib 'lib';
 use DB::DuckDB;
 
-plan 30;
+plan 44;
 
 # ---------------------------------------------------------------- helpers
 sub count-rows($db, Str $table --> Int) {
@@ -156,4 +156,78 @@ sub count-rows($db, Str $table --> Int) {
     is-deeply $db.query('select i, s, d from ord order by i').arrays.map(*.List).List,
         ((1, 'a', 1.0e0), (2, 'b', 2.0e0)).List,
         'reordered values land in the table columns, not on DEFAULT';
+}
+
+# --------------------------- ON CONFLICT batches go through a TEMP staging
+# A prepared statement per row was the only option for ON CONFLICT, which is
+# ~850x slower than the appender on a large batch.  `execute-many` now loads
+# the rows into a TEMP table through the appender and replays them with one
+# INSERT ... SELECT that carries the clause.
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table st1 (i integer primary key, s varchar, n integer default 7)');
+    $db.execute("insert into st1(i, s) values (1, 'old')");
+
+    my @rows = (1..64).map({ ($_, "v$_") }).List;
+    is $db.execute-many('insert into st1(i, s) values (?, ?) on conflict do nothing', @rows),
+        63, 'a staged ON CONFLICT DO NOTHING batch reports only the inserted rows';
+    is count-rows($db, 'st1'), 64, 'the staged batch was applied';
+    is $db.query('select n from st1 where i = 5').value.Int, 7,
+        'columns left out of the statement keep their DEFAULT';
+    is $db.execute-many('insert into st1(i, s) values (?, ?) on conflict (i) do nothing', @rows),
+        0, 'a repeat run inserts nothing';
+    is $db.query("select count(*) from duckdb_tables() where table_name like '__db_duckdb_stage%'").value.Int,
+        0, 'the staging table is dropped again';
+
+    is $db.execute-many('insert into st1(i, s) values (?, ?) on conflict (i) do update set s = excluded.s',
+        ((1, 'new1'), (2, 'new2'), (100, 'new100'))), 3,
+        'DO UPDATE is staged as well';
+    is-deeply $db.query('select i, s from st1 where i in (1, 2, 100) order by i')
+                .arrays.map(*.List).List,
+        ((1, 'new1'), (2, 'new2'), (100, 'new100')).List,
+        'and every staged row was applied';
+}
+
+# Duplicate keys inside the batch make the bulk replay lossy (the INSERT ...
+# SELECT applies DO UPDATE once per key, not once per row), so those batches
+# have to stay on the prepared path -- last row still wins.
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table st2 (i integer primary key, s varchar)');
+
+    my @rows = (0..31).map({ ($_, "d$_") }).List;
+    @rows.push((0, 'first'), (0, 'last'));
+
+    is $db.execute-many('insert into st2(i, s) values (?, ?) on conflict (i) do update set s = excluded.s', @rows),
+        34, 'a batch with duplicate keys still reports one change per row';
+    is $db.query('select s from st2 where i = 0').value.Str, 'last',
+        'and keeps the prepared path, so the last row wins';
+}
+
+# A failure halfway through a staged batch must not leave rows behind.
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table st3 (i integer primary key, s varchar not null)');
+
+    my @rows = (0..31).map({ ($_, "v$_") }).List;
+    @rows.push((32, Any));
+
+    throws-like { $db.execute-many('insert into st3(i, s) values (?, ?) on conflict do nothing', @rows) },
+        DB::DuckDB::Error, 'a bad row fails the staged batch';
+    is count-rows($db, 'st3'), 0, 'and the rollback leaves no rows behind';
+    is $db.query("select count(*) from duckdb_tables() where table_name like '__db_duckdb_stage%'").value.Int,
+        0, 'and the staging table is gone';
+}
+
+# The statement's column order has to be mapped onto table order for the
+# staged load too, exactly as the appender path does.
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table st4 (a integer primary key, b varchar, c double)');
+
+    is $db.execute-many('insert into st4(c, a, b) values (?, ?, ?) on conflict do nothing',
+        (0..31).map({ ($_ + 0.5, $_, "x$_") }).List), 32,
+        'a staged batch honours a reordered column list';
+    is-deeply $db.query('select a, b, c from st4 order by a limit 1').arrays.map(*.List).List,
+        ((0, 'x0', 0.5e0),).List, 'and the values land in the right columns';
 }

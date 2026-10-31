@@ -182,6 +182,9 @@ class DB::DuckDB::ColumnView
     has Bool $!lazy = False;
     has @!chunks;
     has @!dec;
+    # Segments decoded with `:typed`, kept apart from @!dec because the same
+    # segment answers two different value types depending on the caller.
+    has @!tdec;
 
     submethod BUILD(Int :$!index!, Int :$!elems!, Int :$!tid!, Str :$type,
                     Int :$width!, Int :$scale = 0, :$!result,
@@ -204,6 +207,7 @@ class DB::DuckDB::ColumnView
         $!lazy   = $lazy && @chunks.elems > 0;
         @!chunks = $!lazy ?? @chunks.List !! ();
         @!dec    = @!chunks.map({ Mu }).List;
+        @!tdec   = @!chunks.map({ Mu }).List;
 
         my @masks;
         for @!valid.List -> $ptr {
@@ -344,27 +348,53 @@ class DB::DuckDB::ColumnView
     }
 
     #| Decode the segment holding row $s, once, and return its values.
-    method !ensure-seg(int $s --> List)
+    #| `:typed` keeps its own cache: the same segment answers Date/DateTime
+    #| values for a typed read and text for an ordinary one.
+    method !ensure-seg(int $s, Bool :$typed = False --> List)
     {
-        my $seg = @!dec[$s];
+        my $seg = $typed ?? @!tdec[$s] !! @!dec[$s];
         return $seg if $seg.defined;
 
         my @dst;
         # The row count lives in a plain Int hash; assigning into a native
         # variable coerces it without the uint64() sub's boxed-return trap.
         my uint64 $size = @!rows[$s];
-        $!result.decode-column-into(@dst, @!chunks[$s], $!index, $size);
+        $!result.decode-column-into(@dst, @!chunks[$s], $!index, $size,
+                                    :$typed);
         $seg = @dst.List;
-        @!dec[$s] = $seg;
+        $typed ?? (@!tdec[$s] = $seg) !! (@!dec[$s] = $seg);
         $seg;
     }
 
-    method !lazy-at(uint64 $i --> Mu)
+    method !lazy-at(uint64 $i, Bool :$typed = False --> Mu)
     {
         my int $s = self!seg($i);
-        my $seg = self!ensure-seg($s);
+        my $seg = self!ensure-seg($s, :$typed);
         my uint64 $off = $i - @!bases[$s];
         $off < $seg.elems ?? $seg[$off] !! Any;
+    }
+
+    #| DuckDB's own text for a DATE or TIMESTAMP is lossless enough to rebuild
+    #| the value from, which is what lets a materialised copy -- a slice, a
+    #| batch, a `from-list` view -- still answer `:typed` reads.  Only the
+    #| plain shape is accepted: a `(BC)` suffix, `infinity`, a TIME or a TZ
+    #| variant comes back as the text it went in as, rather than a wrong value.
+    method !typed-from-text(Mu $v --> Mu)
+    {
+        return $v unless $v.defined;
+        return $v unless $v ~~ Str;
+
+        given $!tid {
+            when DUCKDB_TYPE_DATE {
+                return $v ~~ /^ \d**4 '-' \d**2 '-' \d**2 $/ ?? Date.new($v) !! $v;
+            }
+            when DUCKDB_TYPE_TIMESTAMP | DUCKDB_TYPE_TIMESTAMP_S
+               | DUCKDB_TYPE_TIMESTAMP_MS | DUCKDB_TYPE_TIMESTAMP_NS {
+                return $v ~~ /^ \d**4 '-' \d**2 '-' \d**2 ' ' \d**2 ':' \d**2 ':' \d**2 [ '.' \d+ ]? $/
+                    ?? DateTime.new($v.subst(' ', 'T') ~ 'Z') !! $v;
+            }
+            default { return $v }
+        }
     }
 
     #| Row $i on the decoded side of the column: a lazy segment decode for
@@ -383,19 +413,20 @@ class DB::DuckDB::ColumnView
     #| segment and then copy it again into @out.  A whole-column read does not
     #| need a second copy of values it is about to keep, and it does not
     #| populate the segment cache -- the caller now holds the values.
-    method !lazy-all(--> List)
+    method !lazy-all(Bool :$typed = False --> List)
     {
         my @out;
         my uint64 $s = 0;
         my uint64 $n = @!chunks.elems;
         while $s < $n {
-            my $cached = @!dec[$s];
+            my $cached = $typed ?? @!tdec[$s] !! @!dec[$s];
             if $cached.defined {
                 @out.append: |$cached;
             }
             else {
                 my uint64 $size = @!rows[$s];
-                $!result.decode-column-into(@out, @!chunks[$s], $!index, $size);
+                $!result.decode-column-into(@out, @!chunks[$s], $!index, $size,
+                                            :$typed);
             }
             $s++;
         }
@@ -482,9 +513,16 @@ class DB::DuckDB::ColumnView
     #| The value at row $i rendered the way `column()` renders it.  Raw
     #| numeric columns are formatted here; every other type comes straight
     #| from the decoded fallback Array.
-    method at(uint64 $i --> Mu)
+    #|
+    #| `:typed` answers DATE rows as Raku `Date` and TIMESTAMP rows as a
+    #| UTC `DateTime`, which is the one thing the text forms cannot give
+    #| back cheaply.  Everything without a lossless mapping (TIME, the TZ
+    #| variants, DECIMAL, ENUM, ...) is returned exactly as without it.
+    method at(uint64 $i, Bool :$typed = False --> Mu)
     {
         self!guard;
+        return self!lazy-at($i, :typed) if $typed && !$!raw && $!lazy;
+        return self!typed-from-text(self!boxed-at($i)) if $typed && !$!raw;
         return self!boxed-at($i) unless $!raw;
         return Any if self.is-null($i);
 
@@ -539,14 +577,19 @@ class DB::DuckDB::ColumnView
 
     #| The whole column as a List with `column()`'s value types.  This is the
     #| convenience path: it allocates, so it is the wrong tool for bulk work.
-    method to-list(--> List)
+    #|
+    #| `:typed` gives Raku values where one exists (Date / DateTime) and
+    #| leaves everything else as the text `column()` would answer.
+    method to-list(Bool :$typed = False --> List)
     {
         self!guard;
         unless $!raw {
             # Lazy columns decode only the segments that exist, once, and
             # reuse the cached result on every later call.
-            return self!lazy-all if $!lazy;
-            return @!boxed.List;
+            return self!lazy-all(:$typed) if $!lazy;
+            return $typed
+                ?? @!boxed.map({ self!typed-from-text($_) }).List
+                !! @!boxed.List;
         }
 
         my Str $mode = '';

@@ -584,9 +584,23 @@ DECIMAL 三条都打平了 DuckDB 自己的渲染（1.2–1.5），比改前快 
 时间、DECIMAL、ENUM 三条原生通道已闭环。清单里只剩 Parquet 直读写与"VARCHAR 批量造 Str"，
 前者是端到端最大项，后者按 7.6 的判定条件（< 0.4 µs/值才做）仍未达标。
 
----
+### 7.10 时序 `:typed` 与 `ON CONFLICT` 暂存（0.9.1，2026-10-31）
 
-## 附：本机复核命令
+§7.8 把 DATE/TIME/TIMESTAMP 的**文本渲染**做到了 1.2–1.4 µs/值，代价是调用方只拿到 `Str`。
+0.9.1 补了一条并行的出口：`at($i, :typed)` / `to-list(:typed)` 直接把整数载荷造成
+`Date` / UTC `DateTime`（秒以下留 `Rat`），DATE 用 `Base-Date-Time` 加法，TIMESTAMP 用
+`DateTime.new($secs[, timezone => 0])`；`floor-div` 处理 1970 前的负值（`div` 向零截断会偏一秒）。
+TIME / TIMESTAMPTZ 不做映射——裸时钟与带时区的戳没有无损的 Raku 值。
+
+写入侧：带 `ON CONFLICT` 的批次此前只能逐行 prepared。0.9.1 改成「TEMP 暂存表 + 一条
+`INSERT ... SELECT` 回放」，20k 行 **55.6 s → 0.25 s（226×）**，100k 行 245.7 s → 0.69 s。
+判定细节与踩坑见 `HANDOFF.md` §8.8，这里只记两条实测结论：
+
+1. **批量回放的 `DO UPDATE` 是「每键一次」，逐行路径是「每行一次」。** 所以批内有重复键时
+   必须回落逐行（末值胜），否则语义会变。`DO NOTHING` 不受影响，两种语义等价。
+2. **CTAS `... LIMIT 0` 正好给出 appender 需要的形状**：列类型照抄目标表、约束不带过来；
+   而给 appender 传 `:schema<temp>` 会失败，裸表名才会被解析到 `temp` schema。
+
 
 ```
 # 写入路径基准（单进程单模式，避免 GC 噪声交叉污染）

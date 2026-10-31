@@ -15,6 +15,50 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.9.1 - 2026-10-31
+
+### Added
+
+* **`at(:typed)` / `to-list(:typed)` on `ColumnView`: temporal columns as Raku
+  values.** DATE comes back as a `Date`, every `TIMESTAMP_*` as a UTC
+  `DateTime` with sub-second digits kept as a `Rat`, both built straight from
+  the integer payload instead of formatting the text and parsing it back. A
+  raw view decodes typed segments into a cache of their own -- the same
+  column answers `Date`/`DateTime` for a typed read and text otherwise -- while
+  a slice, a batch or a detached `from-list` view rebuilds the value from
+  DuckDB's own text and keeps that text for `(BC)`, `infinity` and anything
+  else that is not the plain shape. TIME and TIMESTAMPTZ stay text: there is
+  no lossless Raku value to map a bare clock or a zoned stamp onto. 53
+  assertions in `t/12-temporal.rakutest`.
+* **`TextColumn.to-list` decodes one `Str` per ASCII window.** The payload is
+  laid out back to back, so a window that starts and ends on row boundaries
+  can be decoded in one piece and sliced with `substr`; a window whose byte
+  count exceeds its character count (non-ASCII) falls back to the per-row
+  `subbuf` + `decode`, and windows are capped at 8 MiB so the extra memory is
+  one window rather than a second copy of the payload. One million 40-byte
+  strings: 3.91 s before, 1.91 s after (best of 3). `DB_DUCKDB_NO_TEXT_WHOLE=1`
+  forces the old path.
+
+### Changed
+
+* **`execute-many` stages `ON CONFLICT` batches instead of running one
+  prepared statement per row.** For a batch of at least 32 rows whose statement
+  is `INSERT INTO t [(cols)] VALUES (?...) [ON CONFLICT ...]`, the rows are
+  loaded into a `__db_duckdb_stage_N` TEMP table through the appender (created
+  by CTAS `... limit 0`, so the column types come from the target and the
+  constraints do not) and replayed with a single `INSERT ... SELECT` that
+  carries the original clause; the table is dropped on the way out.
+  `DO NOTHING` always takes this path, because skipping a row gives the same
+  result whether the rows go in one at a time or all at once. `DO UPDATE`
+  takes it only when the clause names its conflict target explicitly and the
+  batch holds no duplicate key: the bulk form applies `DO UPDATE` once per
+  key, the prepared path once per row, so a batch with repeated keys keeps the
+  prepared path and its last-row-wins order. Everything else -- `RETURNING`,
+  expressions, sub-selects, `ON CONSTRAINT`, narrow batches -- is unchanged.
+  The batch stays inside the usual transaction: a failing row rolls the whole
+  thing back and leaves no staging table behind. A 20k-row upsert batch drops
+  from 55.6 s to 0.25 s, 100k rows to 0.69 s.
+
 ## 0.9.0 - 2026-10-31
 
 ### Added

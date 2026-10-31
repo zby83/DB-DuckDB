@@ -1,4 +1,4 @@
-# HANDOFF — DB::DuckDB 0.9.0
+# HANDOFF — DB::DuckDB 0.9.1
 
 > 交接对象：接手维护者。本文所有数字为本机实测，出处见 `duckdb-perf-next-steps.md` 与 `CHANGES.md`。
 > 交接时点：2026-10-29，提交 `f66db4e`，工作区干净。
@@ -17,18 +17,23 @@
 > shim ABI 由 5 抬到 **6**：新增 `dkd_varchar_unpack_base(..., offset_base)`，旧符号保留为 `base=0` 包装。
 > 实测 1M×VARCHAR(40) 构建 156 ms（`to-list` 仍 1535 ms，差距在 Raku 侧装箱）；
 > 标签 `v0.9.0` 已推 origin。
+> **0.9.1 补记**：三件事——`ColumnView.at(:typed)` / `to-list(:typed)` 把 DATE / TIMESTAMP
+> 直接建成 `Date` / `DateTime`（不再先渲染文本再解析，见 §8.7）；`TextColumn.to-list` 改整窗
+> 解码 ASCII（1M×40 B 3.91 s → 1.91 s）；`execute-many` 让带 `ON CONFLICT` 的批次走 TEMP 暂存表
+> + 一条 `INSERT ... SELECT` 回放（20k 行 55.6 s → 0.25 s，见 §8.8）。
 
 ---
 
 ## 0. 三十秒版本
 
 一个 Raku 的 DuckDB 驱动（NativeCall 绑定 libduckdb 2.x，实现 `DB` role）。
-当前 0.9.0 的状态：**读取路径补齐了字节级出口**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
+当前 0.9.1 的状态：**读写两侧都有绕开逐值装箱的出口**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
 都有 C 通道从原生载荷直接渲染；Parquet 读写已在 0.8.0 接上（走 SQL 层，见 §8.1）；
 Arrow 无 shim 路径的释放泄漏在 0.8.1 修掉（§8.4）；三个 shim 的构建与缓存卫生在 0.8.2/0.8.3 统一（§8.5）；
-0.9.0 新增 `TextColumn` 零拷贝文本列（§8.6），需要吞吐时改走 `.text`，逐值 `column()` 的成本没变。
+0.9.0 新增 `TextColumn` 零拷贝文本列（§8.6），需要吞吐时改走 `.text`；
+0.9.1 补上时序的 `:typed` 值（§8.7）与 `ON CONFLICT` 批次的暂存写入（§8.8）。
 
-- 16 个测试文件（461 个断言），Windows 与 WSL Ubuntu 双平台全绿
+- 16 个测试文件（514 个断言），Windows 与 WSL Ubuntu 双平台全绿
 - 无 C 编译器时全线回落到纯 Raku（含 `TextColumn` 的逐值兜底），功能不变、只是慢
 - 遗留：逐值取文本仍是 1.26 µs/值；批量读已由 `.text` 绕开（§8.2、§8.6）
 
@@ -109,7 +114,8 @@ t/01..16-*.rakutest                测试，16 个，可单独 raku 运行
 | 0.8.1 | Arrow 无 shim 释放不再每次造 call stub | 60 轮 +69 MB → +2 MB |
 | 0.8.2 | Arrow 回落真实化、Arrow shim 并发加固 | 6 进程并发首建 6/6 通过 |
 | 0.8.3 | `ShimCache` 统一缓存清理；Bridge 改 FNV-1a 内容指纹 | 缓存 8 个文件（4 死）→ 4 个全活 |
-| 0.9.0 | `TextColumn` 零拷贝文本列（shim ABI 6，新增 `offset_base`） | 1M 值构建 156 ms；`to-list` 1535 ms |
+| 0.9.0 | `TextColumn` 零拷贝文本列（shim ABI 6，新增 `offset_base`） | 1M 值构建 156 ms；`to-list` 1.9 s |
+| 0.9.1 | 时序 `:typed` 值、`to-list` 整窗解码、`execute-many` 的 `ON CONFLICT` 暂存 | `to-list` 3.91→1.91 s；20k upsert 55.6 s→0.25 s |
 
 ---
 
@@ -142,6 +148,8 @@ t/01..16-*.rakutest                测试，16 个，可单独 raku 运行
 | 现有 Raku 层 prepared（含 Result + 解码） | 0.486 ms/次 |
 | Appender 写 10 万行 × 4 列 | 330 ms |
 | 多值 INSERT（1000 行/句，事务内） | 6 453 ms（**19.5×** 慢于 Appender） |
+| `execute-many` + `ON CONFLICT`，20k 行（暂存路径） | 0.25 s（逐行 prepared 55.6 s，**226×**） |
+| 同上，100k 行 | 0.69 s（逐行 prepared 245.7 s） |
 
 结论：语句固定成本的大头在 `execute` 本身，不在 `prepare`；Raku 层相对纯 C 只多 0.07–0.10 ms/语句。
 **单行点查不需要再优化**，逐值 `.at()` 的 8.7 µs/值只影响大循环遍历，那种场景应改用 `.chunks` / `to-list`。
@@ -291,6 +299,9 @@ stub，且 VM 不回收**。实测：release 指针在所有 chunk 上是同一�
 - 三张并行的表：`offset($i)` / `length($i)` / `is-null($i)`，也可整张拿 `offset-buffer` /
   `length-buffer` / `null-buffer` 自己做批处理（例如交给 C 或 NQP 层）；
 - `at($i)` / `to-list` 是便利出口，会造 `Str`，**慢**（见下），只用于校验与小结果。
+  0.9.1 起 `to-list` 把一个窗口内的 ASCII 载荷整块 `decode` 后按 `substr` 切片，只在窗口
+  非纯 ASCII（`chars` < 字节数）时回落到逐行 `subbuf` + `decode`；窗口上限 8 MiB，
+  `DB_DUCKDB_NO_TEXT_WHOLE=1` 可强制旧路径。
 
 实现要点（改之前必读）：
 - 复用 `resources/duckdb-varchar-shim.c` 的解包循环，新增
@@ -313,10 +324,50 @@ stub，且 VM 不回收**。实测：release 指针在所有 chunk 上是同一�
 | 出口 | 耗时 |
 |---|---:|
 | `column-view($i).text` 构建 | **156 ms** |
-| 同列 `to-list` | 1535 ms |
+| 同列 `to-list` | 1 910 ms（整窗解码；逐行 3 910 ms） |
 | `byte-size` | 41,896,900 |
 
 ---
+
+### 8.7 时序值的 `:typed` 出口 —— 0.9.1 已完成
+动机：`at()` / `column()` 为了和 DuckDB 的 `::VARCHAR` 逐字一致，把 DATE / TIMESTAMP 渲染成文本
+（`t/12` 里 1.38 / 1.22 µs/值）；调用方拿到的是 `Str`，做日期算术还得自己解析。
+`at($i, :typed)` / `to-list(:typed)` 反过来：直接把整数载荷造成 `Date` / UTC `DateTime`
+（秒以下保留为 `Rat`），DATE 用 `Date.new(1970,1,1).later(days => $days)`，
+TIMESTAMP 用 `DateTime.new($secs[, timezone => 0])`，`floor-div` 保证 1970 前的负时间戳落在正确的秒。
+
+实现要点（改之前必读）：
+- 原始视图的 typed 段有**独立缓存** `@!tdec`：同一段普通读返回文本、typed 读返回值，两者不能共用一格。
+- 切片 / 批量 / 脱离视图（`from-list`）拿不到载荷，只能从 DuckDB 自己的文本重建（`!typed-from-text`）；
+  `(BC)` 后缀、`infinity`、TIME、TIMESTAMPTZ 一律原样返回文本，**宁可给文本也不给错的日期**。
+- TIME 与 TIMESTAMPTZ 不做映射：裸时钟 / 带时区的戳没有无损的 Raku 值可落。
+- 覆盖：`t/12-temporal.rakutest` 53 条（raw / 切片 / 脱离三种视图 × DATE / 三种 TIMESTAMP / 回退形态）。
+
+### 8.8 `execute-many` 的 `ON CONFLICT` 暂存 —— 0.9.1 已完成
+历史事实（§8.1 记过）：带 `ON CONFLICT` 的批次只能逐行 prepared，11.3 µs/行量级；
+而「灌 TEMP 表再 `INSERT ... SELECT`」比 appender 慢 850× 的结论只对**逐行 statement** 成立，
+批量回放实测快两个数量级。
+
+现在的路径：语句能解析成 `INSERT INTO t [(cols)] VALUES (?...)` 且带 `ON CONFLICT` 尾子句、
+批量 ≥ `STAGING-MIN-ROWS = 32` 时，`!insert-plan` 把尾子句原样存进 `tail`，然后
+- `CREATE TEMP TABLE __db_duckdb_stage_N AS SELECT <table 全列> FROM <target> LIMIT 0`
+  ——CTAS 复制**类型**、丢掉**约束**，正好是 appender 需要的样子；
+- appender 灌暂存表（`execute-many` 传裸表名即可，**别传 `:schema<temp>`**，会报
+  `Table ""."temp".x could not be found`）；
+- 一条 `INSERT INTO <target> (<cols>) SELECT <cols> FROM <stage> <tail>` 回放，返回变更行数；
+- `LEAVE` 里 `drop table if exists`，失败时上层事务回滚，残留 0 行、0 张表。
+
+判定规则（改之前必读）：
+- `DO NOTHING` 恒可暂存：跳过一行在「逐行」与「一次性」两种语义下结果相同（含批内重复键）。
+- `DO UPDATE` 只在**显式冲突目标** `ON CONFLICT (cols) DO UPDATE` 且**批内无重复键**时暂存：
+  批量 `INSERT ... SELECT` 对同一键只应用一次 `DO UPDATE`，逐行路径是每行一次（末值胜）。
+  批内键重复时用 `.raku` 拼键值（`1` 与 `'1'` 要区分开），重复即回落逐行。
+- `ON CONSTRAINT`、`RETURNING`、表达式、子查询、窄批次一律走原来的逐行路径。
+- 语义差异（有意接受）：批量回放里同一语句的多行对同一目标的 `DO UPDATE` 只发生一次。
+
+实测（Windows，单进程，含建表开销）：20k 行 55.6 s → 0.25 s；100k 行 245.7 s → 0.69 s。
+`t/05-appender.rakutest` 增 14 条断言（DO NOTHING 计数与 DEFAULT 保留、全重复 0 行、临时表清理、
+DO UPDATE、批内重复键末值胜、失败回滚无残留、列序置换）。
 
 ## 9. 复核命令
 

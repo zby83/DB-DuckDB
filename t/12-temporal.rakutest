@@ -170,4 +170,60 @@ my @tz-want = $db.query("select (TIMESTAMP '2000-01-01 00:00:00'::TIMESTAMPTZ)::
 is @tz[0], @tz-want[0], 'TIMESTAMPTZ still comes back as DuckDB renders it';
 ok @tz[0] ~~ Str, 'TIMESTAMPTZ is a Str';
 
+# ------------------------------------------------------------ typed values
+# `:typed` is the opposite trade from the renderers above: instead of
+# reproducing DuckDB's text, it hands back a value the caller can do date
+# arithmetic with -- DATE as `Date`, TIMESTAMP* as a UTC `DateTime`.  Types
+# with no lossless mapping (TIME, TIMESTAMPTZ) must keep their text form
+# rather than quietly changing shape.
+$db.execute('create table td (d DATE, ts TIMESTAMP, tss TIMESTAMP_S, tsms TIMESTAMP_MS,
+                              tsns TIMESTAMP_NS, tm TIME, tz TIMESTAMPTZ, n BIGINT)');
+$db.execute(q{insert into td values
+    (DATE '2024-02-29', TIMESTAMP '2024-02-29 12:34:56.123456', TIMESTAMP_S '2024-02-29 12:34:56',
+     TIMESTAMP_MS '2024-02-29 12:34:56.123', TIMESTAMP_NS '2024-02-29 12:34:56.123456789',
+     TIME '12:34:56.123456', TIMESTAMPTZ '2024-02-29 12:34:56+00', 42),
+    (DATE '1969-12-31', TIMESTAMP '1969-12-31 23:59:58.5', TIMESTAMP_S '1969-12-31 23:59:58',
+     TIMESTAMP_MS '1969-12-31 23:59:58.5', TIMESTAMP_NS '1969-12-31 23:59:58.5',
+     TIME '00:00:00', TIMESTAMPTZ '1970-01-01 00:00:00+00', -1),
+    (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)});
+
+my @tc = $db.query('select d, ts, tss, tsms, tsns, tm, tz, n from td').column-views;
+my %col;
+my @names = <d ts tss tsms tsns tm tz n>;
+for @names.kv -> $k, $name { %col{$name} = @tc[$k] }
+
+is %col<d>.at(0, :typed).^name, q{Date}, 'DATE typed read is a Date';
+is-deeply %col<d>.at(0, :typed), Date.new('2024-02-29'), 'DATE value is the stored day';
+is-deeply %col<d>.at(1, :typed), Date.new('1969-12-31'), 'pre-epoch DATE keeps its day';
+is %col<d>.at(2, :typed).defined, False, 'NULL DATE stays undefined under :typed';
+is %col<d>.at(0).^name, q{Str}, 'without :typed DATE is still the rendered text';
+
+is %col<ts>.at(0, :typed).^name, q{DateTime}, 'TIMESTAMP typed read is a DateTime';
+is %col<ts>.at(0, :typed).Str, '2024-02-29T12:34:56.123456Z',
+   'TIMESTAMP keeps the microseconds and is labelled UTC';
+is %col<ts>.at(1, :typed).Str, '1969-12-31T23:59:58.500000Z',
+   'a pre-epoch timestamp lands on the right second, not one off';
+is %col<ts>.at(1, :typed).posix, -2, 'and its epoch seconds are floored';
+
+is %col<tss>.at(0, :typed).Str, '2024-02-29T12:34:56Z', 'TIMESTAMP_S maps to whole seconds';
+is %col<tsms>.at(0, :typed).Str, '2024-02-29T12:34:56.123000Z', 'TIMESTAMP_MS keeps milliseconds';
+is %col<tsns>.at(0, :typed).posix, 1709210096,
+   'TIMESTAMP_NS lands on the same second as the other precisions';
+is %col<tsms>.at(1, :typed).Str, '1969-12-31T23:59:58.500000Z',
+   'a fractional pre-epoch timestamp is not shifted by a second';
+
+is %col<tm>.at(0, :typed).^name, q{Str}, 'TIME has no value type, so :typed leaves it as text';
+is %col<tz>.at(0, :typed).^name, q{Str}, 'TIMESTAMPTZ is session-zone text, so :typed leaves it alone';
+is %col<n>.at(0, :typed), 42, 'a numeric column is unaffected by :typed';
+
+is %col<d>.to-list(:typed).grep({ $_.defined }).map({ $_.^name }).unique.List, ('Date',),
+   'to-list(:typed) is typed for every non-NULL row';
+is %col<ts>.to-list(:typed)[^2]».Str.List,
+   ('2024-02-29T12:34:56.123456Z', '1969-12-31T23:59:58.500000Z'),
+   'to-list(:typed) agrees with at(:typed)';
+is-deeply %col<ts>.to-list(:typed)[2], Any, 'and still answers NULL as an undefined value';
+is %col<ts>.to-list[0].^name, 'Str', 'a plain to-list is untouched by the new path';
+is %col<ts>.slice(0, 2).to-list(:typed).map({ $_.^name }).List, ('DateTime', 'DateTime'),
+   'a slice keeps the typed values';
+
 done-testing;

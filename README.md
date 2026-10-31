@@ -194,9 +194,16 @@ $db.execute('rollback');                              # both rows are gone
 ```
 
 `execute-many` only routes to the appender when the statement is a plain
-`INSERT INTO t [(cols)] VALUES (?...)`; anything else ( `ON CONFLICT`,
-`RETURNING`, expressions, sub-selects) runs as one prepared statement inside the
-same transaction.
+`INSERT INTO t [(cols)] VALUES (?...)`. A batch that adds `ON CONFLICT` is
+*staged* instead: from 32 rows up, the values go into a TEMP table through the
+appender and are replayed with one `INSERT ... SELECT` that keeps the clause, so
+a 20k-row upsert costs 0.25 s rather than 55.6 s. `DO NOTHING` always takes that
+path; `DO UPDATE` takes it only when the clause names its conflict target and
+the batch has no duplicate key -- the bulk form updates a key once where the
+prepared path updates it per row, so anything else stays sequential. Everything
+left (`RETURNING`, expressions, sub-selects, `ON CONSTRAINT`, narrow batches)
+still runs as one prepared statement per row inside the same transaction, and a
+failure in a staged batch rolls back with no staging table left behind.
 
 ## Session options
 
@@ -231,6 +238,7 @@ say $ids.sum;       # walks the raw buffer, skips NULLs
 say $ids.min;       # same
 say $ids.count;     # non-NULL values
 say $ids.to-list;   # List, built with a typed loop (fastest full read)
+say $dates.at(0, :typed);  # Date, for DATE / TIMESTAMP columns
 say $ids.slice(0, 100);   # a narrower view, no copy
 ```
 
@@ -239,6 +247,14 @@ say $ids.slice(0, 100);   # a narrower view, no copy
 Raku value for every type, but for `VARCHAR`, dates, wide `DECIMAL` and nested
 types it goes through the same decoder the boxed path uses, so `to-list` is the
 better choice there. `$r.column-views` returns all columns at once.
+
+Temporal columns can skip the text form: `at($i, :typed)` and `to-list(:typed)`
+answer DATE as a `Date` and every `TIMESTAMP_*` as a UTC `DateTime` (fractional
+seconds kept as a `Rat`), built from the integer payload rather than formatted
+and re-parsed. TIME and TIMESTAMPTZ keep their text, because there is no
+lossless Raku value for a bare clock or an explicitly zoned stamp. A sliced or
+materialised view rebuilds the value from DuckDB's own text, so `(BC)` and
+`infinity` come back as the text they went in as instead of a wrong date.
 
 The view borrows the result's memory: it is only valid while `$r` is alive, and
 reading it after `$result.finish` raises.
@@ -267,9 +283,9 @@ $t.to-list;           # List of Str/Any, for compatibility with column()
 
 Use it for anything that does not need a string object per row: grouping,
 hashing, length filters, writing the column back out, feeding a parser. On one
-million 40-byte strings the export costs 156 ms against 1535 ms for `to-list`,
-and the rows read back byte for byte identical across chunk seams
-(`t/16-text-column.rakutest`, 45 assertions).
+million 40-byte strings the export costs 156 ms against 1.9 s for `to-list`
+(3.9 s before it learned to decode whole ASCII windows), and the rows read back
+byte for byte identical across chunk seams (`t/16-text-column.rakutest`).
 
 The tables are borrowed: `offset-buffer` / `length-buffer` / `null-buffer`
 expose the raw `CArray`s so a hot loop can index them without a method call per

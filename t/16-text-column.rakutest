@@ -150,6 +150,88 @@ throws-like { $fallback.text }, Exception,
     message => rx/'needs a result materialised by column'/,
     'a decoded-only view is refused with an explanation';
 
+# ------------------------------------------------------------- bulk to-list
+# `.to-list` cuts the payload into windows and decodes a whole window at once
+# instead of asking for one substring per row.  The answers have to be the
+# same ones `.at` gives -- including across a window boundary, where a value
+# is split between two windows, and for the rows whose value is empty rather
+# than NULL.
+$c.execute('CREATE TABLE wide (id BIGINT, s VARCHAR)');
+$c.execute(q{INSERT INTO wide
+              SELECT i, repeat('x', 40 + (i % 7)) FROM range(0, 300000) t(i)});
+
+my $wide = views-of('SELECT s FROM wide')[0].text;
+is $wide.elems, 300000, 'a column larger than one window reports every row';
+
+# 300000 = 42857 * 7 + 1, so every width in 40..46 appears 42857 times and
+# the width 40 once more.
+my Int $want-bytes = 42857 * (40 .. 46).sum + 40;
+is $wide.byte-size, $want-bytes, 'payload size is the sum of the value lengths';
+
+# The window edge is a byte offset, not a row number: find the row that
+# straddles it and make sure it came out in one piece.
+my Int $edge = 8 * 1024 * 1024;
+my Int $straddle = 0;
+for ^$wide.elems -> $i {
+    my Int $end = $wide.offset($i) + $wide.length($i);
+    if $edge >= $wide.offset($i) && $edge <= $end && $wide.length($i) > 0 {
+        $straddle = $i;
+        last;
+    }
+}
+ok $straddle > 0, 'a row does straddle the window edge';
+
+my @list = $wide.to-list;
+is @list.elems, 300000, 'to-list answers one value per row';
+is @list[$straddle], $wide.at($straddle),
+   'the value crossing the window edge is not spliced together wrongly';
+is @list[$straddle].chars, 40 + ($straddle % 7), 'and it keeps its full length';
+
+my @sample = (0, 1, 2, 4095, 4096, $straddle - 1, $straddle, $straddle + 1,
+              299998, 299999).grep({ 0 <= $_ < 300000 });
+is-deeply @list[@sample].List, @sample.map({ $wide.at($_) }).List,
+   'sampled rows agree with at()';
+
+is @list.map(*.chars).sum, $want-bytes, 'every value decoded back to its own width';
+
+# NULL and the empty string must not collapse into one another in a window.
+$c.execute('CREATE TABLE mixed (s VARCHAR)');
+$c.execute(q{INSERT INTO mixed SELECT CASE WHEN i % 3 == 0 THEN NULL
+                                            WHEN i % 3 == 1 THEN ''
+                                            ELSE 'v' || i END
+              FROM range(0, 20000) t(i)});
+my $mixed = views-of('SELECT s FROM mixed')[0].text;
+my @m = $mixed.to-list;
+is @m.elems, 20000, 'mixed window keeps every row';
+is @m.grep({ !$_.defined }).elems, 6667, 'NULLs stay undefined';
+is @m.grep({ $_.defined && $_ eq '' }).elems, 6667, 'empty strings stay defined';
+is @m[19997], 'v19997', 'and the values keep their text';
+
+# A payload that is not pure ASCII falls back to the row by row path; it must
+# answer exactly the same bytes.
+$c.execute('CREATE TABLE uni (s VARCHAR)');
+$c.execute(q{INSERT INTO uni SELECT repeat('中', (i % 5) + 1) || 'a' FROM range(0, 5000) t(i)});
+my $uni = views-of('SELECT s FROM uni')[0].text;
+my @u = $uni.to-list;
+is @u.elems, 5000, 'non-ASCII payload keeps every row';
+is @u[4999], $uni.at(4999), 'and answers the same value as at()';
+
+# The opt-out flag must change nothing but the strategy.
+{
+    %*ENV<DB_DUCKDB_NO_TEXT_WHOLE> = '1';
+    my @whole-off = $wide.to-list;
+    %*ENV<DB_DUCKDB_NO_TEXT_WHOLE>:delete;
+    is-deeply @whole-off, @list, 'the row by row fallback answers the same values';
+}
+
+# An empty payload with rows still reports its rows.
+$c.execute('CREATE TABLE blank (s VARCHAR)');
+$c.execute(q{INSERT INTO blank SELECT '' FROM range(0, 5000) t(i)});
+my $blank = views-of('SELECT s FROM blank')[0].text;
+is $blank.byte-size, 0, 'empty strings cost no payload bytes';
+is $blank.to-list.elems, 5000, 'and to-list still answers one value per row';
+is $blank.to-list.grep({ $_.defined }).elems, 5000, 'all of them defined';
+
 # ------------------------------------------------------- availability flag
 ok DB::DuckDB::TextColumn::text-column-available(),
    'the byte export is available in this test run (the shim built)';
