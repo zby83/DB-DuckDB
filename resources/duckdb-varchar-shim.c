@@ -213,8 +213,10 @@ typedef union {
  * driver that finds an older .dll in the cache can stop trusting it instead
  * of dying on a missing symbol.  Version 2 added dkd_varchar_join(),
  * version 4 added dkd_temporal_join(), version 5 added dkd_decimal_join()
- * (and renumbered the temporal kinds to start at 1). */
-#define DKD_SHIM_ABI 5
+ * (and renumbered the temporal kinds to start at 1), version 6 added
+ * dkd_varchar_unpack_base() so a multi-chunk column can be filled with
+ * column-wide offsets instead of per-chunk ones. */
+#define DKD_SHIM_ABI 6
 
 DKD_EXPORT uint32_t dkd_shim_abi(void)
 {
@@ -231,16 +233,24 @@ DKD_EXPORT uint32_t dkd_shim_abi(void)
  * offsets   Optional, receives the byte offset of each payload in `out`.
  * lens      Optional, receives the byte length of each payload.
  * nulls     Optional, receives 1 for NULL rows and 0 otherwise.
+ * offset_base
+ *           Added to every entry written to `offsets`.  A column spread over
+ *           several chunks writes chunk 2 at buf + base, so the offsets it
+ *           stores there must be absolute too; doing that here keeps the
+ *           per-row fixup out of Raku, where it costs ~0.5 s per million
+ *           rows.  It does NOT shift where the payloads land: `out` is
+ *           already the slice this chunk owns.
  *
  * Returns the total number of payload bytes the column needs, so a caller
  * that passes out = NULL can size the buffer without a second output pass.
  */
-DKD_EXPORT uint64_t dkd_varchar_unpack(const void *data,
-                                       const uint64_t *validity,
-                                       uint64_t n,
-                                       char *out, uint64_t cap,
-                                       uint64_t *offsets, uint32_t *lens,
-                                       uint8_t *nulls)
+DKD_EXPORT uint64_t dkd_varchar_unpack_base(const void *data,
+                                            const uint64_t *validity,
+                                            uint64_t n,
+                                            char *out, uint64_t cap,
+                                            uint64_t *offsets, uint32_t *lens,
+                                            uint8_t *nulls,
+                                            uint64_t offset_base)
 {
     const dkd_string_t *s;
     dkd_string_t *stage = NULL;
@@ -290,7 +300,7 @@ DKD_EXPORT uint64_t dkd_varchar_unpack(const void *data,
         uint32_t len;
 
         if (is_null) {
-            if (offsets) offsets[i] = total;
+            if (offsets) offsets[i] = offset_base + total;
             if (lens)    lens[i]    = 0;
             if (nulls)   nulls[i]   = 1;
             continue;
@@ -304,7 +314,7 @@ DKD_EXPORT uint64_t dkd_varchar_unpack(const void *data,
             free(stage);
             return DKD_NOT_FLAT;
         }
-        if (offsets) offsets[i] = total;
+        if (offsets) offsets[i] = offset_base + total;
         if (lens)    lens[i]    = len;
         if (nulls)   nulls[i]   = 0;
 
@@ -331,6 +341,20 @@ DKD_EXPORT uint64_t dkd_varchar_unpack(const void *data,
     }
     free(stage);
     return total;
+}
+
+/* The single-chunk spelling: offsets relative to `out`, which is what every
+ * caller that fills one buffer per vector wants.  Kept as its own symbol so
+ * the ABI of version 5 callers does not change. */
+DKD_EXPORT uint64_t dkd_varchar_unpack(const void *data,
+                                       const uint64_t *validity,
+                                       uint64_t n,
+                                       char *out, uint64_t cap,
+                                       uint64_t *offsets, uint32_t *lens,
+                                       uint8_t *nulls)
+{
+    return dkd_varchar_unpack_base(data, validity, n, out, cap,
+                                   offsets, lens, nulls, 0);
 }
 
 /* Returned when a payload happens to contain `sep` or `nullmark`, which would

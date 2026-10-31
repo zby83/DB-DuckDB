@@ -264,6 +264,39 @@ class DB::DuckDB::ColumnView
 
     method is-unsigned(--> Bool) { UNSIGNED{$!tid} }
 
+    #| A byte oriented view of a VARCHAR or BLOB column: one payload buffer
+    #| plus per-row byte offsets, built without constructing a single Str.
+    #|
+    #| This is the counterpart of `.sum` for text.  Use it when a column is
+    #| going to be grouped, hashed, length-filtered, written back out or
+    #| parsed -- anything that does not actually need a Raku string object
+    #| per row.  `.at($i)` on the returned object still hands back one Str,
+    #| but only for the rows that need it.
+    #|
+    #|     my $t = $result.column-view(2).text;
+    #|     say $t.byte-size;              # 40 MB, one allocation
+    #|     $t.bytes-at($i)                # Buf slice, no decode
+    #|     $t.at($i)                      # Str, one per call
+    #|
+    #| Dies for every other type -- numeric columns already have zero-copy
+    #| accessors (`int64`, `num64`, `sum`), and temporal / decimal columns
+    #| are rendered from their integer payload.
+    method text(--> Mu)
+    {
+        self!guard;
+        die ".text is only defined for VARCHAR/BLOB columns, not {$!type}"
+            unless $!tid == DUCKDB_TYPE_VARCHAR || $!tid == DUCKDB_TYPE_BLOB;
+        die ".text needs a result materialised by column-views; this view "
+          ~ "was built from already decoded values"
+            unless $!lazy && @!chunks.elems;
+
+        require ::('DB::DuckDB::TextColumn');
+        ::('DB::DuckDB::TextColumn').build(
+            index => $!index, elems => $!elems, tid => $!tid, type => $!type,
+            result => $!result, chunks => @!chunks, rows => @!rows,
+        );
+    }
+
     #| Index of the chunk holding row $i.  Chunk sizes are uniform in
     #| practice, so the common case is a division; a binary search covers
     #| uneven chunking (a partially consumed result, an odd last chunk).

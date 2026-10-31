@@ -32,6 +32,12 @@ sub dkd-varchar-unpack(Pointer $data, Pointer $validity, uint64 $n,
                        Pointer $nulls --> uint64)
     is native(&shim-library) is symbol('dkd_varchar_unpack') { * }
 
+sub dkd-varchar-unpack-base(Pointer $data, Pointer $validity, uint64 $n,
+                            Pointer $out, uint64 $cap,
+                            Pointer $offsets, Pointer $lens,
+                            Pointer $nulls, uint64 $offset-base --> uint64)
+    is native(&shim-library) is symbol('dkd_varchar_unpack_base') { * }
+
 sub dkd-varchar-join(Pointer $data, Pointer $validity, uint64 $n,
                      Pointer $out, uint64 $cap,
                      uint8 $sep, uint8 $nullmark --> uint64)
@@ -320,4 +326,50 @@ our sub unpack-varchar(Pointer $data, Pointer $validity, uint64 $n --> Mu)
         $i++;
     }
     @out.List;
+}
+
+#| Byte level unpack: the same layout unpack-varchar() produces, but handed
+#| to the caller's own buffers instead of being turned into Str.
+#|
+#| `$out` receives the payloads back to back (may be a null Pointer for a
+#| sizing pass), `$offsets` gets one uint64 per row, `$lens` one uint32,
+#| `$nulls` one uint8 (1 for SQL NULL).  Any of them may be a null Pointer
+#| when the caller does not need it.
+#|
+#| Returns the total payload byte count the vector needs -- the same number
+#| on a sizing pass and a filling pass -- or UINT64_MAX when the vector is
+#| not flat (a dictionary or selection vector), which the caller must treat
+#| as "use the per-value decoder instead".  This is the entry point
+#| DB::DuckDB::TextColumn uses to expose a zero-Str view of a string column.
+our sub unpack-varchar-into(Pointer $data, Pointer $validity, uint64 $n,
+                            Pointer $out, uint64 $cap,
+                            Pointer $offsets, Pointer $lens,
+                            Pointer $nulls,
+                            uint64 $offset-base = 0 --> uint64) is export
+{
+    # A column spread over several chunks fills each chunk at buf + base, so
+    # the offsets stored for that chunk have to be absolute too -- otherwise
+    # every chunk's table starts at 0 and row 2048 of a two-chunk column
+    # claims to live at byte 0.  The addition belongs in C: doing it per row
+    # in Raku costs ~0.5 s per million rows, more than the whole export.
+    if $offset-base == 0 {
+        return dkd-varchar-unpack($data, $validity, $n, $out, $cap,
+                                  $offsets, $lens, $nulls);
+    }
+
+    return dkd-varchar-unpack-base($data, $validity, $n, $out, $cap,
+                                   $offsets, $lens, $nulls, $offset-base)
+        if shim-abi() >= 6;
+
+    # Library older than ABI 6: no _base entry point.  Only reachable when
+    # DB_DUCKDB_VARCHAR_SHIM points at a prebuilt library (the cache rebuilds
+    # anything below the ABI this driver expects), so the slow fixup is fine.
+    my uint64 $got = dkd-varchar-unpack($data, $validity, $n, $out, $cap,
+                                       $offsets, $lens, $nulls);
+    if $got < NOT-FLAT && $n && $offsets {
+        my CArray[uint64] $offs = nativecast(CArray[uint64], $offsets);
+        my uint64 $i = 0;
+        while $i < $n { $offs[$i] = $offs[$i] + $offset-base; $i++ }
+    }
+    $got;
 }

@@ -243,6 +243,47 @@ better choice there. `$r.column-views` returns all columns at once.
 The view borrows the result's memory: it is only valid while `$r` is alive, and
 reading it after `$result.finish` raises.
 
+### Zero-copy text columns
+
+Text is the one type the view above still boxes, because `at($i)` on a
+`VARCHAR` has to return a `Str`. `.text` gives the column back as bytes
+instead: one payload buffer, plus a byte offset and a length per row, filled by
+the shim in a single copy per chunk.
+
+```raku
+my $t = $conn.query('SELECT note FROM sales').column-view(0).text;
+
+say $t.type;          # VARCHAR
+say $t.elems;         # 1_000_000
+say $t.byte-size;     # 41_896_900 -- one buffer, one allocation
+$t.bytes;             # the whole payload, back to back (Buf, borrowed)
+$t.offset(7);         # byte offset of row 7 inside .bytes
+$t.length(7);         # byte length (UTF-8 bytes, not characters)
+$t.bytes-at(7);       # Buf slice -- no decode, no Str
+$t.at(7);             # Str, one allocation, only when you ask for it
+$t.is-null(7);        # signals NULL; an empty string is length 0 but not NULL
+$t.to-list;           # List of Str/Any, for compatibility with column()
+```
+
+Use it for anything that does not need a string object per row: grouping,
+hashing, length filters, writing the column back out, feeding a parser. On one
+million 40-byte strings the export costs 156 ms against 1535 ms for `to-list`,
+and the rows read back byte for byte identical across chunk seams
+(`t/16-text-column.rakutest`, 45 assertions).
+
+The tables are borrowed: `offset-buffer` / `length-buffer` / `null-buffer`
+expose the raw `CArray`s so a hot loop can index them without a method call per
+row. Treat them as read-only, and keep the result alive while the column is in
+use -- a streamed result recycles its chunks, so `.text` on a streaming view is
+a detached copy.
+
+`BLOB` columns work the same way; the payload is the bytes as stored. Other
+types are refused: numeric columns already have `int64` / `num64` / `sum`, and
+temporal and `DECIMAL` values are rendered from their integer payload. When the
+C shim is unavailable, `.text` refuses with an explanation rather than
+silently falling back to the slow path -- check
+`DB::DuckDB::TextColumn::text-column-available()` first if you want to branch.
+
 ## Parallel decoding
 
 `column-arrays` can decode the columns of a materialised result on several

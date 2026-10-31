@@ -51,7 +51,7 @@ sub shim-target(--> IO::Path)
 #| ABI of the entry points this driver expects.  Bumped together with
 #| DKD_SHIM_ABI in the C file; a cached library built from an older source is
 #| rebuilt instead of being loaded and then failing on a missing symbol.
-our constant SHIM-ABI = 5;
+our constant SHIM-ABI = 6;
 
 #| Directories the compiled library may live in, in order of preference: the
 #| configured cache, an ABI-specific subdirectory of it, then the temp

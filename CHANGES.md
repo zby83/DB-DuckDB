@@ -15,6 +15,35 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.9.0 - 2026-10-31
+
+### Added
+
+* **`DB::DuckDB::TextColumn`: a byte oriented export of a VARCHAR / BLOB
+  column.** `column-view(2).text` returns one payload buffer plus a per-row
+  byte offset and length, filled by the shim with a single copy per chunk --
+  no `Str` per row, no boxing. `bytes`, `offset`, `length`, `bytes-at`,
+  `offset-buffer`, `length-buffer`, `null-buffer`, `is-null`, `at`, `to-list`,
+  `byte-size` and `count` are the accessors; `at` still returns one `Str`, but
+  only for the rows you ask for. One million 40-byte strings: 156 ms to
+  export, against 1535 ms for `to-list`, rows identical across chunk seams.
+  Other types are refused -- numeric columns already have `int64` / `num64` /
+  `sum`. When the shim is missing, `.text` refuses with an explanation instead
+  of silently using the slow path; `TextColumn::text-column-available()`
+  answers that question up front.
+* **`dkd_varchar_unpack_base()`**, shim ABI 6: `dkd_varchar_unpack` numbers a
+  chunk's payloads from 0, so a column spread over several chunks stored every
+  chunk's offsets relative to its own slice -- row 2048 of a two-chunk column
+  claimed to live at byte 0. The new entry point takes an `offset_base` and
+  adds it to each entry, which keeps the fix at one store per row inside C;
+  the same fixup in Raku measured 503 ms per million rows, more than the whole
+  export. `dkd_varchar_unpack` stays as a wrapper with base 0, so the ABI of
+  existing callers is unchanged, and the cache rebuilds anything below ABI 6.
+* `t/16-text-column.rakutest` (45 assertions): payload layout, NULL versus
+  empty string, the inline/pointer boundary at 12 bytes, multibyte payloads,
+  chunk seams in a 5000-row result, BLOB columns, the refusals, and the
+  `offset[i] == sum(length[0..i-1])` invariant that makes byte slicing legal.
+
 ## 0.8.3 - 2026-10-29
 
 ### Fixed

@@ -1,0 +1,157 @@
+use Test;
+use NativeCall;
+use DB::DuckDB;
+use DB::DuckDB::Native;
+use DB::DuckDB::TextColumn;
+
+# Tests for DB::DuckDB::TextColumn -- the byte oriented export of a VARCHAR
+# or BLOB column (0.9.0).
+#
+# Contract being pinned:
+#   * `.bytes` is the exact UTF-8 payload of every row, back to back;
+#   * `.offset($i)` / `.length($i)` describe row `$i` inside that buffer;
+#   * NULL is length 0 with the NULL flag set, and an empty string is length
+#     0 without it -- the two must stay distinguishable;
+#   * `.at($i)` reproduces exactly what `column()` would have produced;
+#   * the column is assembled across chunk boundaries, so a value that starts
+#     in one chunk is never mixed up with one from the next.
+
+my $db = DB::DuckDB.new;
+my $c = $db.connect;
+
+sub views-of(Str $sql, |args --> List)
+{
+    $c.query($sql, |args).column-views;
+}
+
+# ---------------------------------------------------------------- basics
+$c.execute('CREATE TABLE t (id BIGINT, s VARCHAR)');
+$c.execute(q{INSERT INTO t VALUES (1, 'hello'), (2, NULL), (3, ''), (4, ?), (5, ?)},
+           'x' x 40, '中文测试多字节');
+
+my $view = views-of('SELECT id, s FROM t ORDER BY id')[1];
+my $text = $view.text;
+
+is $text.elems, 5, 'row count';
+is $text.type, 'VARCHAR', 'type name is carried over';
+is $text.count, 4, 'NULL is not counted';
+is $text.byte-size, 66, 'payload buffer holds 5 + 0 + 0 + 40 + 21 bytes';
+
+is $text.offset(0), 0, 'first row starts at byte 0';
+is $text.length(0), 5, 'row 0 length';
+is $text.offset(1), 5, 'a NULL takes no bytes';
+is $text.length(1), 0, 'row 1 length is 0';
+is $text.offset(2), 5, 'the empty string takes no bytes either';
+is $text.length(2), 0, 'row 2 length is 0';
+is $text.offset(3), 5, 'row 3 offset';
+is $text.length(3), 40, 'row 3 length';
+is $text.offset(4), 45, 'row 4 offset';
+is $text.length(4), 21, 'multibyte payload measures bytes, not characters';
+
+ok $text.is-null(1), 'row 1 is NULL';
+nok $text.is-null(2), 'an empty string is not NULL';
+nok $text.is-null(0), 'row 0 is not NULL';
+
+is $text.at(0), 'hello', 'row 0 text';
+is $text.at(1), Any, 'NULL comes back as Any';
+is $text.at(2), '', 'empty string comes back as an empty Str';
+is $text.at(4), '中文测试多字节', 'multibyte value round trips';
+
+is $text.bytes-at(0), 'hello'.encode('utf-8'), 'bytes-at returns raw UTF-8';
+is $text.bytes-at(4), '中文测试多字节'.encode('utf-8'), 'bytes-at on multibyte';
+is $text.bytes-at(2).elems, 0, 'bytes-at of the empty string is empty';
+is $text.bytes-at(1).elems, 0, 'bytes-at of NULL is empty';
+
+# The whole payload buffer must be readable and correct, not just per row.
+is $text.bytes.decode('utf-8'),
+   'hello' ~ 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' ~ '中文测试多字节',
+   'the buffer is exactly the concatenated payloads';
+
+is $text.to-list, ('hello', Any, '', 'x' x 40, '中文测试多字节'),
+   'to-list matches column()';
+
+# ------------------------------------------------- inline/pointer boundary
+# duckdb_string_t inlines up to 12 bytes and switches to a pointer above it.
+# Both spellings of the same length must survive the round trip.
+my @lens = 1, 11, 12, 13, 14, 200, 2048;
+$c.execute('CREATE TABLE b (s VARCHAR)');
+$c.execute('INSERT INTO b VALUES (?)', ('a' x $_) ~ $_)
+    for @lens;
+my $bt = views-of('SELECT s FROM b')[0].text;
+is $bt.to-list, @lens.map({ ('a' x $_) ~ $_ }).List,
+   'values on both sides of the inline/pointer boundary round trip';
+
+# ------------------------------------------------------ chunk boundaries
+# A materialised result is split into 2048-row chunks; the export has to
+# stitch them without losing a byte at the seam.
+my @expected;
+my $n = 5000;
+for ^$n -> $i { @expected.push: "row-{$i}-" ~ ('z' x ($i % 50)) }
+$c.execute('CREATE TABLE big (i BIGINT, s VARCHAR)');
+$c.insert-rows('big', (^$n).map({ ($_, "row-{$_}-" ~ ('z' x ($_ % 50))) }));
+
+my $big = views-of('SELECT i, s FROM big ORDER BY i')[1].text;
+is $big.elems, $n, 'chunked column keeps every row';
+is $big.to-list, @expected.List, 'chunked column keeps every value in order';
+is $big.byte-size, @expected.map(*.chars).sum, 'ASCII payload size adds up';
+
+# Every offset must equal the sum of the lengths before it -- the property
+# that makes byte slicing correct.
+my $running = 0;
+my $ok = True;
+my CArray[uint64] $offs = $big.offset-buffer;
+my CArray[uint32] $lens = $big.length-buffer;
+for ^$n -> $i {
+    if $offs[$i] != $running { $ok = False; last }
+    $running += $lens[$i];
+}
+ok $ok, 'offset[i] is the sum of length[0..i-1] across chunk seams';
+
+# ------------------------------------------------------------ NULL density
+$c.execute('CREATE TABLE n (s VARCHAR)');
+$c.execute('INSERT INTO n VALUES (?), (NULL), (NULL), (?)', 'a', 'b');
+my $nt = views-of('SELECT s FROM n ORDER BY s NULLS LAST')[0].text;
+is $nt.count, 2, 'two of four rows are non-NULL';
+is $nt.null-buffer[0] + $nt.null-buffer[1] + $nt.null-buffer[2] + $nt.null-buffer[3],
+   2, 'NULL flags mark exactly the NULL rows';
+
+# An all-NULL column has an empty payload but must still report its rows.
+$c.execute('CREATE TABLE z (s VARCHAR)');
+$c.execute('INSERT INTO z VALUES (NULL), (NULL)');
+my $zt = views-of('SELECT s FROM z')[0].text;
+is $zt.byte-size, 0, 'all-NULL column needs no payload bytes';
+is $zt.elems, 2, 'but still knows how many rows it has';
+is $zt.count, 0, 'and reports zero non-NULL values';
+is $zt.at(0), Any, 'and answers Any for every row';
+
+# ---------------------------------------------------------------- BLOB
+$c.execute('CREATE TABLE bl (x BLOB)');
+$c.execute('INSERT INTO bl VALUES (?), (?)', Blob.new(0x00, 0xff, 0x10), Blob.new(1, 2, 3));
+my $bl = views-of('SELECT x FROM bl')[0].text;
+is $bl.byte-size, 6, 'BLOB payloads are exported byte for byte';
+is $bl.bytes-at(0).elems, 3, 'first blob length';
+is $bl.bytes-at(1), Buf.new(1, 2, 3), 'second blob bytes';
+
+# ------------------------------------------------------------- refusals
+throws-like { views-of('SELECT 1 AS x')[0].text }, Exception,
+    message => rx/'only defined for VARCHAR'/,
+    'a numeric column has no text view';
+
+throws-like { views-of('SELECT 1 AS x')[0].text }, Exception,
+    message => rx/'only defined for'/,
+    'the refusal names the type';
+
+# A view built from decoded values (no chunk handles) cannot be exported.
+my $fallback = DB::DuckDB::ColumnView.from-list(
+    index => 0, values => ('a', 'b'), tid => DUCKDB_TYPE_VARCHAR,
+    type => 'VARCHAR', result => Nil,
+);
+throws-like { $fallback.text }, Exception,
+    message => rx/'needs a result materialised by column'/,
+    'a decoded-only view is refused with an explanation';
+
+# ------------------------------------------------------- availability flag
+ok DB::DuckDB::TextColumn::text-column-available(),
+   'the byte export is available in this test run (the shim built)';
+
+done-testing;
