@@ -54,8 +54,9 @@ including the chunks `column-views` holds for lazy decoding (released in `free`)
 were never destroyed cost ~235 KB each, which is what made a 200k-row query leak ~23 MB per
 round; the whole suite now runs flat across hundreds of rounds.
 
-Not implemented (yet): callbacks/UDFs, extension loading, and anything that needs a by-value
-struct return (see *Design notes*).
+Out of scope for 1.x: callbacks/UDFs, extension loading, and anything that needs a by-value
+struct return (see *Design notes*). These are not half-finished features waiting for a patch
+release -- the 1.x line will not grow them; a 2.0 is where that kind of change would land.
 
 ## Stability
 
