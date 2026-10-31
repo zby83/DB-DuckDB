@@ -1,4 +1,4 @@
-# HANDOFF — DB::DuckDB 0.7.1
+# HANDOFF — DB::DuckDB 0.9.0
 
 > 交接对象：接手维护者。本文所有数字为本机实测，出处见 `duckdb-perf-next-steps.md` 与 `CHANGES.md`。
 > 交接时点：2026-10-29，提交 `f66db4e`，工作区干净。
@@ -12,19 +12,25 @@
 > Arrow shim 构建补齐并发加固（私有名 + per-file ABI 戳）；另清 5 处注释乱码。
 > **0.8.3 补记**：§8.5 的缓存卫生做成 `DB::DuckDB::ShimCache` 统一清理（实测 8 个文件 → 4 个全活）；
 > Bridge 的两处同类问题一并修掉——mtime 判断换成 FNV-1a 内容指纹、构建加并发加固。
+> **0.9.0 补记**：新增 `DB::DuckDB::TextColumn` 零拷贝文本列视图（`column-view($i).text`），
+> VARCHAR/BLOB 不再逐值造 `Str`，而是给出连续字节缓冲 + offset/length/NULL 三张表（详见 §8.6）。
+> shim ABI 由 5 抬到 **6**：新增 `dkd_varchar_unpack_base(..., offset_base)`，旧符号保留为 `base=0` 包装。
+> 实测 1M×VARCHAR(40) 构建 156 ms（`to-list` 仍 1535 ms，差距在 Raku 侧装箱）；
+> 标签 `v0.9.0` 已推 origin。
 
 ---
 
 ## 0. 三十秒版本
 
 一个 Raku 的 DuckDB 驱动（NativeCall 绑定 libduckdb 2.x，实现 `DB` role）。
-当前 0.8.3 的状态：**读取路径的性能改造已收尾**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
+当前 0.9.0 的状态：**读取路径补齐了字节级出口**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
 都有 C 通道从原生载荷直接渲染；Parquet 读写已在 0.8.0 接上（走 SQL 层，见 §8.1）；
-Arrow 无 shim 路径的释放泄漏在 0.8.1 修掉（§8.4）；三个 shim 的构建与缓存卫生在 0.8.2/0.8.3 统一（§8.5）。
+Arrow 无 shim 路径的释放泄漏在 0.8.1 修掉（§8.4）；三个 shim 的构建与缓存卫生在 0.8.2/0.8.3 统一（§8.5）；
+0.9.0 新增 `TextColumn` 零拷贝文本列（§8.6），需要吞吐时改走 `.text`，逐值 `column()` 的成本没变。
 
-- 15 个测试文件（416 个断言），Windows 与 WSL Ubuntu 双平台全绿
-- 无 C 编译器时全线回落到纯 Raku，功能不变、只是慢
-- 遗留：VARCHAR 批量造 Str（判定线未达，§8.2）
+- 16 个测试文件（461 个断言），Windows 与 WSL Ubuntu 双平台全绿
+- 无 C 编译器时全线回落到纯 Raku（含 `TextColumn` 的逐值兜底），功能不变、只是慢
+- 遗留：逐值取文本仍是 1.26 µs/值；批量读已由 `.text` 绕开（§8.2、§8.6）
 
 ---
 
@@ -69,6 +75,7 @@ lib/DB/DuckDB/Parquet.rakumod      Parquet 读写的 SQL 构造：路径绑定�
 lib/DB/DuckDB/ShimCache.rakumod    三个 shim 共用的缓存清理（.bak / 孤儿戳 / 过期私有构建）
 lib/DB/DuckDB/Chunk.rakumod        chunk 包装、生命周期
 lib/DB/DuckDB/ColumnView.rakumod   零装箱列视图（0.6.8 起是真惰性）
+lib/DB/DuckDB/TextColumn.rakumod   零拷贝文本列视图（0.9.0，字节缓冲 + offset/length/NULL 表）
 lib/DB/DuckDB/Appender.rakumod     批量写入
 lib/DB/DuckDB/VarcharShim.rakumod  VARCHAR/时间/DECIMAL shim 的构建、缓存、ABI 校验
 lib/DB/DuckDB/VarcharShim/Native.rakumod  shim 的 NativeCall 声明（join-varchar / join-temporal / join-decimal）
@@ -78,7 +85,7 @@ resources/duckdb-varchar-shim.c    自包含 C：string_t 布局解包 + 时间�
 resources/duckdb-arrow-shim.c      Arrow release 回调
 resources/duckdb-result-shim.c     by-value 结果结构的辅助
 tools/perf/*.raku|*.ps1            基准与探针（见 §9）
-t/01..13-*.rakutest                测试，13 个，可单独 raku 运行
+t/01..16-*.rakutest                测试，16 个，可单独 raku 运行
 ```
 
 ---
@@ -97,6 +104,12 @@ t/01..13-*.rakutest                测试，13 个，可单独 raku 运行
 | 0.6.9 | DATE/TIME/TIMESTAMP 从整数载荷渲染（shim ABI 4） | DATE 8.38→1.38、TIMESTAMP 23.35→1.22、TIME 4.58→1.27 µs/值 |
 | 0.7.0 | DECIMAL 在 C 里渲染、ENUM 查字典（ABI 5） | DECIMAL(9,2) 2.45→1.23、(18,4) 3.52→1.24、(38,10) 9.42→1.48、ENUM 2.71→0.61 µs/值 |
 | 0.7.1 | 修 Linux 安装（msvcrt/libc 依赖误判）、shim 并发构建加固 | 见 §7.10–7.12 |
+| 0.7.2 | README 与代码对齐、清 `stamp-file` / `abi-stamp` 死代码 | — |
+| 0.8.0 | Parquet 读写在 SQL 层落地（`DB::DuckDB::Parquet`） | 写 1M×4 列 0.033 s；读与表扫描同速 |
+| 0.8.1 | Arrow 无 shim 释放不再每次造 call stub | 60 轮 +69 MB → +2 MB |
+| 0.8.2 | Arrow 回落真实化、Arrow shim 并发加固 | 6 进程并发首建 6/6 通过 |
+| 0.8.3 | `ShimCache` 统一缓存清理；Bridge 改 FNV-1a 内容指纹 | 缓存 8 个文件（4 死）→ 4 个全活 |
+| 0.9.0 | `TextColumn` 零拷贝文本列（shim ABI 6，新增 `offset_base`） | 1M 值构建 156 ms；`to-list` 1535 ms |
 
 ---
 
@@ -149,9 +162,12 @@ t/01..13-*.rakutest                测试，13 个，可单独 raku 运行
    精确性优先，需要结构化时在调用点自己转。
 5. **shim 全程可选**。没编译器就回落纯 Raku，同一份数据两条路的 digest 必须相等（测试里逐字节比对）。
    `DB::DuckDB::Result` 的默认 `abi=0`，只有 shim 真正可用才把 ABI 抬上去。
-6. **shim ABI 版本 = 契约**。当前 **5**。新增通道必须：C 侧加函数 → `SHIM-ABI` 加一 →
+6. **shim ABI 版本 = 契约**。当前 **6**。新增通道必须：C 侧加函数 → `SHIM-ABI` 加一 →
    `Result.rakumod` 的探测条件同步（如 `$abi >= 4`）→ 加 digest 三路径比对测试。
    **kind 编码一律从 1 起**：`0` 在 Raku 里是假值，`elsif` 分支会静默跳过（0.6.9 踩过）。
+   **给已有符号加参数也算破 ABI**（0.9.0：`dkd_varchar_unpack` → `..._base` 多一个 `offset_base`）：
+   老库里同名符号参数个数不同，NativeCall 不会报错只会读错栈，必须靠 ABI 号拒绝加载
+   并回落到 Raku 兜底路径。
 7. **prepared 语句按连接缓存**，连接销毁时一并销毁；`close` 兜底清理调用者忘 `finish` 的连接，
    否则 DuckDB 不会释放文件锁。
 8. **Alien 依赖是钉死的**（`Alien::Libduckdb:ver<1.1.0>` = libduckdb 2.0.0）。C API 跨大版本不
@@ -173,7 +189,7 @@ t/01..13-*.rakutest                测试，13 个，可单独 raku 运行
 | `RakuAST` 优化 | 无用 | 只作用于编译期，与运行期解码无关 |
 | DECIMAL 用纯 Raku 定点渲染 | 搬进 C | 纯 Raku 单值格式化 1.71 µs > DuckDB 自己格式化 1.19 µs；在 Raku 里逐值拼十进制文本注定输 |
 | 写入路径继续压（P3） | 主动搁置 | 收益不抵复杂度，Appender 已比多值 INSERT 快 19.5× |
-| VARCHAR 批量造 `Str` | 暂不做 | 判定线是 <0.4 µs/值，实测未达 |
+| VARCHAR 批量造 `Str` | 暂不做（0.9.0 绕开） | 判定线是 <0.4 µs/值，实测未达；改用 `TextColumn` 提供不走 `Str` 的出口（§8.6） |
 
 ---
 
@@ -225,9 +241,9 @@ t/01..13-*.rakutest                测试，13 个，可单独 raku 运行
 （表 37.7）；`parquet-metadata` 只读 footer，0.6 ms。对比 `execute-many` 的 11.3 µs/行，
 COPY 写每行快约 400 倍。
 
-### 8.2 VARCHAR 批量造 Str —— 判定线未达
+### 8.2 VARCHAR 批量造 Str —— 判定线未达（0.9.0 从另一侧绕开，见 §8.6）
 判定条件是 <0.4 µs/值，当前 0.95–1.33。要再往下只能减少逐值 `substr`（已确认瓶颈在 Raku `substr`，
-不在 C shim）。**没想清楚之前不要动。**
+不在 C shim）。**没想清楚之前不要动**——需要吞吐的调用点改走 `column-view($i).text`，不造 `Str`。
 
 ### 8.3 README 与代码不同步（0.7.2 已解决）
 - `## Status` 仍写 *Not implemented (yet): … `Appender`* —— 实际 Appender 早已实现并有 `t/05-appender.rakutest`
@@ -265,6 +281,41 @@ stub，且 VM 不回收**。实测：release 指针在所有 chunk 上是同一�
   **每次运行都重编译**。改成 C 源内容的 FNV-1a 指纹（`sha1` 不在核心，属 Digest::SHA1）。
 - **直接链接到共享名** → 改成私有名 + rename，6 进程并发首建 6/6 通过。
 
+### 8.6 零拷贝文本列 `TextColumn` —— 0.9.0 已完成
+动机：`column()` / `to-list` 每个值都要在 Raku 里造一个 `Str`（VARCHAR 1.26 µs/值），
+这就是与 Python `fetchnumpy` 的差距所在（1M 行 1240 ms vs 68 ms），而瓶颈在 Raku 侧
+装箱与 `substr`，不在 C 绑定。0.9.0 给出一条完全不造 `Str` 的出口：
+`$result.column-view($i).text`（仅 VARCHAR / BLOB）返回 `DB::DuckDB::TextColumn`，内含
+
+- 一段连续的字节缓冲：`bytes` / `byte-size`，`bytes-at($i)` 直接切 `Buf` 视图；
+- 三张并行的表：`offset($i)` / `length($i)` / `is-null($i)`，也可整张拿 `offset-buffer` /
+  `length-buffer` / `null-buffer` 自己做批处理（例如交给 C 或 NQP 层）；
+- `at($i)` / `to-list` 是便利出口，会造 `Str`，**慢**（见下），只用于校验与小结果。
+
+实现要点（改之前必读）：
+- 复用 `resources/duckdb-varchar-shim.c` 的解包循环，新增
+  `dkd_varchar_unpack_base(data, validity, n, out, cap, offsets, lens, nulls, offset_base)`；
+  旧的 `dkd_varchar_unpack(...)` 保留为 `offset_base = 0` 的包装，`DKD_SHIM_ABI` 5 → 6，
+  `VarcharShim.rakumod` 的 `SHIM-ABI` 同步抬到 6（低于 6 的缓存库会被丢掉重建）。
+- **踩坑（本版唯一的实质 bug）**：原 `dkd_varchar_unpack` 每块都从 `total = 0` 起算 offset，
+  写进 `offsets` 的是**块内相对值**。多个 chunk 拼进同一缓冲后，第二块的 offset 又从 0 开始，
+  于是第 2048 行声称自己在字节 0（`tc-debug.raku` 打印 `bad=5`，从 `i = 2048` 起全错）。
+  **修在 C 侧**：在 Raku 里逐行补基址实测 503.6 ms/百万行（`offbase.raku`），不可接受。
+- Raku 侧两趟：pass 1 只累加 sizing（总字节数 + 每行长度），pass 2 按 row-base / byte-base
+  推进指针写三张表。非 flat 向量（嵌套 / 字典编码）回落 `!from-values` 逐值解码，语义不变、只是慢。
+- `unpack-varchar-into` 增 `offset-base` 参数；运行时遇到 ABI < 6 的旧库走 Raku 兜底循环。
+- 校验：`tc-verify-1m.raku` 100 万行逐值对比 `to-list` **0 处不一致**；offset 断层扫描 0 处；
+  `sum(length)` 与 `byte-size` 精确相等。`t/16-text-column.rakutest` 45 条断言，覆盖跨 chunk
+  边界（2048）、inline/pointer 分界（12 字节）、多字节 UTF-8、NULL 与空串区分、拒绝 numeric、
+  拒绝 decoded-only、无 shim 时的可用性判断。
+
+实测（1M 行 VARCHAR(40)，Windows，best-of-3）：
+| 出口 | 耗时 |
+|---|---:|
+| `column-view($i).text` 构建 | **156 ms** |
+| 同列 `to-list` | 1535 ms |
+| `byte-size` | 41,896,900 |
+
 ---
 
 ## 9. 复核命令
@@ -283,6 +334,9 @@ raku -Ilib tools/perf/bench-varchar-shapes.raku
 raku -Ilib tools/perf/bench-parquet.raku 1000000
 raku -Ilib tools/perf/bench-temporal.raku 1000000
 raku -Ilib tools/perf/probe-dec-enum.raku 1000000
+
+# 零拷贝文本列（构建耗时、offset 连续性、与 to-list 逐值比对）
+raku -Ilib t\16-text-column.rakutest
 
 # 惰性视图内存曲线（外部采样子进程 RSS，别在 Raku 里拉 PowerShell）
 powershell -File tools/perf/probe-views-rss.ps1 -Rows 200000 -Rounds 200 [-Path chunks]
@@ -306,20 +360,22 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 - **版本号**：SemVer。pre-1.0 阶段 minor 同时承载新功能与行为变更；只有破 `DB` role 契约时才升 `api`。
 - **每次发布**：`META6.json` 版本 + `CHANGES.md` 新段（Fixed / Changed / Added，附实测数字）。
 - **提交风格**：`<area>: <what> (<version>)`，例如 `Render DECIMAL in C and decode ENUM by dictionary (0.7.0)`。
-- **必跑门槛**：13 个测试全绿 + Windows 与 WSL 双平台（Linux 首次安装容易漏，0.7.1 就是漏在这里）。
+- **必跑门槛**：16 个测试全绿 + Windows 与 WSL 双平台（Linux 首次安装容易漏，0.7.1 就是漏在这里）。
 - **新增 shim 通道清单**：C 函数 → `SHIM-ABI` +1 → `Result` 探测条件 → digest 三路径比对（C / 纯 Raku / 无 shim）→ 更新 README 的 *Design notes* 与 *Type mapping*。
 
 ---
 
 ## 11. 交接检查清单
 
-- [x] 工作区干净，`f66db4e` 已推 `origin/master`
-- [x] Windows：13 个测试 notok=0
+- [x] 工作区干净，`1f97c25` 已推 `origin/master`
+- [x] Windows：16 个测试 461 个断言 notok=0
 - [x] WSL Ubuntu：`zef install` Testing [OK] → Installing
 - [x] Parquet 直读写 —— 0.8.0
 - [x] Arrow 无 shim 释放泄漏 —— 0.8.1
 - [x] Arrow 无编译器回落失效 + shim 并发加固 —— 0.8.2
 - [x] shim 缓存清理 + Bridge 的 mtime/并发加固 —— 0.8.3
+- [x] 零拷贝文本列 `TextColumn` + shim ABI 6 —— 0.9.0
+- [x] 标签 `v0.9.0`（annotated）已推 origin
 - [x] README 两处过时描述（§8.3）—— 0.7.2
 - [x] `stamp-file` / `abi-stamp` 死代码清理 —— 0.7.2
 
@@ -328,6 +384,14 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 ## 12. 提交历史（近 18 条）
 
 ```
+1f97c25 Add DB::DuckDB::TextColumn for zero-copy VARCHAR/BLOB export
+e0b1670 fix: fingerprint the bridge build and sweep the shim cache (0.8.3)
+46ad0a7 fix: make the Arrow fallback real and harden the shim build (0.8.2)
+bab0019 fix: stop the Arrow release path from leaking a call stub per chunk (0.8.1)
+30935b7 feat: read and write Parquet through the SQL layer (0.8.0)
+595701d docs: record the 0.7.2 cleanup in the handoff checklist (0.7.2)
+9e002d9 docs: add the 0.7.1 handoff notes (0.7.2)
+f22811a docs: sync the README with 0.7.x and drop the dead shim stamps (0.7.2)
 f66db4e Fix Linux install and harden the shim cache (0.7.1)
 3be12d3 Render DECIMAL in C and decode ENUM by dictionary (0.7.0)
 7c1bdd7 Add a DECIMAL/ENUM probe and record what it says
@@ -338,12 +402,4 @@ f4b04e3 Record the two rejected candidates; replace the broken view probes
 b073e40 Arrow module in META6; exports reachable by full name (0.6.8)
 41ae064 docs: bring README in line with 0.6.6/0.6.7
 d16ab4f Parallel decode by column weight; double-buffer streaming prefetch
-e8b826a Arrow C data interface view + fix chunk ownership leak
-a4fcb07 VARCHAR: decode via join+split, drop per-value subbuf, decode lazy columns straight into output
-c180ece perf(read): lazy column-views, plus two point-access fixes (0.6.4)
-7914693 perf(read): cache the readable payload run instead of probing per value in the VARCHAR shim
-3e9bf2b docs(write): measured write numbers, split by Rat coercion
-d742c19 perf(write): column-type driven appender filler, insert-rows 3x faster
-eb118a2 feat(read): parallel column decode for materialised results (0.6.1)
-79e1cf8 docs: mark P1-5 and P1-6 as implemented in 0.6.0
 ```

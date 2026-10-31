@@ -201,6 +201,30 @@ VARCHAR 反而更差（Arrow 没有分隔符，物化只能逐值 `substr`，而
 shim 才真正接管释放——判断 shim 是否生效请开 `DB_DUCKDB_ARROW_DEBUG=1` 看 `ARROW DEBUG: shim release`。
 
 
+**11. 零拷贝文本列 `TextColumn`（新增 API 面）** ✅ 已实现（0.9.0，`column-view($i).text`）
+
+P1-5 的 `ColumnView` 解决的是"不装箱就摸到值"，但 `at`/`to-list` 仍逐值造 `Str`；本节补的是
+**整列一次性取字节**的出口：一段连续缓冲 + `offset`/`length`/`is-null` 三张表，不经过 `Str`，
+`bytes-at($i)` 直接切 `Buf` 视图。
+
+实测（1M 行 VARCHAR(40)，Windows，best-of-3）：
+| 出口 | 耗时 | 备注 |
+|---|---:|---|
+| `.text` 构建 | **156 ms** | 含 C 解包 + 三张表填充 |
+| 同列 `to-list` | 1535 ms | 约 10×，差距全在 Raku 侧装箱 |
+| `byte-size` | 41,896,900 | 与 `sum(length)` 精确相等 |
+
+对 Python 的位置：Python `fetchnumpy` 68 ms（memcpy 语义），`fetchall` 325 ms。`.text` 是"贴近 bytes"
+这一档，156 ms 与 68 ms 的剩余差距主要是 Raku 侧两张 `CArray` 的填充与 GC 记账，不在 C 解包。
+
+ABI 影响：给 `dkd_varchar_unpack` 加 `offset_base` 参数 → `DKD_SHIM_ABI` 5 → 6，旧符号保留为 `base=0`
+包装。**踩坑**：原实现每块 offset 从 0 起算，多块拼同一缓冲后第二块偏移错位（第 2048 行指向字节 0）；
+在 Raku 里逐行补基址 503.6 ms/百万行不可接受，所以修在 C 侧。
+
+未做（下一档，见 HANDOFF §8.6 之后）：`.text` 目前是串行填充，按 `byte-size` 阈值切块并行预计还能
+再降 2–3×；`slice` 视图 / 有序时按值二分查找也未做。
+
+
 ### P2 可选
 
 **8. 分块并行解码 `column-arrays(:parallel)`** ✅ 已实现（0.6.1）
