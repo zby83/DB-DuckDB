@@ -1,4 +1,4 @@
-# HANDOFF — DB::DuckDB 0.9.1
+# HANDOFF — DB::DuckDB 1.0.0
 
 > 交接对象：接手维护者。本文所有数字为本机实测，出处见 `duckdb-perf-next-steps.md` 与 `CHANGES.md`。
 > 交接时点：2026-10-29，提交 `f66db4e`，工作区干净。
@@ -21,13 +21,19 @@
 > 直接建成 `Date` / `DateTime`（不再先渲染文本再解析，见 §8.7）；`TextColumn.to-list` 改整窗
 > 解码 ASCII（1M×40 B 3.91 s → 1.91 s）；`execute-many` 让带 `ON CONFLICT` 的批次走 TEMP 暂存表
 > + 一条 `INSERT ... SELECT` 回放（20k 行 55.6 s → 0.25 s，见 §8.8）。
+> **0.9.2 补记**：`TextColumn.slice($from, $count?)` 零拷贝行窗口（§8.9）；`column-arrays` 默认
+> 并行 + 自适应线程数（阈值 20_000 行，§8.10）；`TextColumn` 并行构建做了、测了、删了（§8.11）；
+> 16 个测试 526 断言全绿，标签 `v0.9.2` 已推 origin。
+> **1.0.0 补记**：行为零变更，只补"稳定版该有的东西"——`LICENSE`（Artistic-2.0）落地、
+> `META6.json` 补 `raku` / `source-url` / `support` / `tags` 并把版本抬到 `1.0.0`（`api` 仍为 `1`）、
+> README 增 *Stability* 段说明公开面与内部面、清掉文档里的 AIGC 前后缀。发布门槛见 §10，复核命令见 §9。
 
 ---
 
 ## 0. 三十秒版本
 
 一个 Raku 的 DuckDB 驱动（NativeCall 绑定 libduckdb 2.x，实现 `DB` role）。
-当前 0.9.1 的状态：**读写两侧都有绕开逐值装箱的出口**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
+当前 1.0.0 的状态：**读写两侧都有绕开逐值装箱的出口**——VARCHAR / 时间 / DECIMAL / ENUM 四类值
 都有 C 通道从原生载荷直接渲染；Parquet 读写已在 0.8.0 接上（走 SQL 层，见 §8.1）；
 Arrow 无 shim 路径的释放泄漏在 0.8.1 修掉（§8.4）；三个 shim 的构建与缓存卫生在 0.8.2/0.8.3 统一（§8.5）；
 0.9.0 新增 `TextColumn` 零拷贝文本列（§8.6），需要吞吐时改走 `.text`；
@@ -449,7 +455,8 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 
 ## 10. 发布约定
 
-- **版本号**：SemVer。pre-1.0 阶段 minor 同时承载新功能与行为变更；只有破 `DB` role 契约时才升 `api`。
+- **版本号**：SemVer，1.0.0 起正式生效——patch 只修 bug，minor 只做向后兼容的新增，破公开面一律等 2.0；
+  `api` 与发行版本解耦，只有破 `DB` role 契约时才升（1.x 期间保持 `"1"`）。公开面与内部面的边界见 README *Stability*。
 - **每次发布**：`META6.json` 版本 + `CHANGES.md` 新段（Fixed / Changed / Added，附实测数字）。
 - **提交风格**：`<area>: <what> (<version>)`，例如 `Render DECIMAL in C and decode ENUM by dictionary (0.7.0)`。
 - **必跑门槛**：16 个测试全绿 + Windows 与 WSL 双平台（Linux 首次安装容易漏，0.7.1 就是漏在这里）。
@@ -459,8 +466,8 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 
 ## 11. 交接检查清单
 
-- [x] 工作区干净，`1f97c25` 已推 `origin/master`
-- [x] Windows：16 个测试 461 个断言 notok=0
+- [x] 1.0.0 起点：工作区干净，`ec4171c`（tag `v0.9.2`）
+- [x] Windows：16 个测试 526 条断言（含子测试）notok=0，每文件 exit=0
 - [x] WSL Ubuntu：`zef install` Testing [OK] → Installing
 - [x] Parquet 直读写 —— 0.8.0
 - [x] Arrow 无 shim 释放泄漏 —— 0.8.1
@@ -468,7 +475,11 @@ zef install . --install-to=inst#/tmp/dkd-test-$$ --force
 - [x] shim 缓存清理 + Bridge 的 mtime/并发加固 —— 0.8.3
 - [x] `TextColumn.slice` 零拷贝视图 + 批内重复键折叠 + `column-arrays` 默认并行 —— 0.9.2
 - [x] 零拷贝文本列 `TextColumn` + shim ABI 6 —— 0.9.0
-- [x] 标签 `v0.9.0`（annotated）已推 origin
+- [x] 标签 `v0.9.0` / `v0.9.1` / `v0.9.2`（annotated）已推 origin
+- [x] `LICENSE`（Artistic-2.0 全文）落地 —— 1.0.0
+- [x] `META6.json`：`version` 1.0.0 + `raku` / `source-url` / `support` / `tags` —— 1.0.0
+- [x] README *Stability* 段（公开面 / 内部面 / 废弃策略）+ *Status* 改写 —— 1.0.0
+- [x] 文档去 AIGC 前后缀（README / CHANGES / perf / docs 两篇）—— 1.0.0
 - [x] README 两处过时描述（§8.3）—— 0.7.2
 - [x] `stamp-file` / `abi-stamp` 死代码清理 —— 0.7.2
 

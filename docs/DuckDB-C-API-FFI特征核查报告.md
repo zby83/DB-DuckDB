@@ -1,16 +1,3 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: aed9bd2c2f3c6f83a54981e0ddb92ca2_86f44537cdfb11f18a50525400cd780f
-    ReservedCode1: gy4YWaOvNJ+nn70tqwNIPTb+6AP4/fZLgzFoIzBPbMppI/013rPvcaZf6L7gTjfoV96GT6chYqsLgJIk4l4qre1tljb3zIVm1Zjon3faX8Pvw3/C25P3bcaJRo4Idr4ZHeqHL5o/0i4ehWgfC5ZYjlRkQuhfTtmMW2uR9usHPsPCS6rW4nFwTKpcQSY=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: aed9bd2c2f3c6f83a54981e0ddb92ca2_86f44537cdfb11f18a50525400cd780f
-    ReservedCode2: gy4YWaOvNJ+nn70tqwNIPTb+6AP4/fZLgzFoIzBPbMppI/013rPvcaZf6L7gTjfoV96GT6chYqsLgJIk4l4qre1tljb3zIVm1Zjon3faX8Pvw3/C25P3bcaJRo4Idr4ZHeqHL5o/0i4ehWgfC5ZYjlRkQuhfTtmMW2uR9usHPsPCS6rW4nFwTKpcQSY=
----
-
-
-
 # DuckDB C API FFI 适配特征核查报告（本机实测）
 
 - 核查时间：2026-10-22
@@ -226,5 +213,3 @@ DUCKDB_C_API duckdb_value duckdb_create_time_tz_value(duckdb_time_tz value);
    - `duckdb_string_t` 匿名 union → 用 `repr('CUnion')` 嵌套两个 `CStruct`，或直接绕开改用 `duckdb_string_t_data` / `duckdb_string_t_length`；
    - 21 种按值结构体 → 各自 `repr('CStruct')` 声明，注意 `duckdb_decimal`（6 字节 padding）、`duckdb_bignum`（尾部 bool padding）、`duckdb_time_struct`（int8→int32 对齐）的字段顺序。
 4. **唯一可考虑写 shim 的场景（可选、非必需）**：注册回调式 UDF（scalar / aggregate / table / copy function）与 `duckdb_extension_access` 函数指针表。属高级扩展能力，基础读写查询链路完全不需要。
-*（内容由AI生成，仅供参考）*
-*（内容由AI生成，仅供参考）*

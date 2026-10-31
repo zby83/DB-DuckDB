@@ -1,11 +1,24 @@
 {
   "name": "DB::DuckDB",
-  "version": "0.9.2",
+  "version": "1.0.0",
   "auth": "zef:skyter10086",
   "authors": [ "skyter10086" ],
   "api": "1",
+  "raku": "6.d",
   "description": "DuckDB driver for the Raku DB interface - NativeCall binding over libduckdb",
   "license": "Artistic-2.0",
+  "source-url": "https://gitee.com/skyter10086/DB-DuckDB.git",
+  "support": {
+    "bugtracker": "https://gitee.com/skyter10086/DB-DuckDB/issues",
+    "source": "https://gitee.com/skyter10086/DB-DuckDB.git"
+  },
+  "tags": [
+    "database",
+    "duckdb",
+    "nativecall",
+    "sql",
+    "olap"
+  ],
   "depends": [
     "DB",
     "Alien::Libduckdb:ver<1.1.0>"

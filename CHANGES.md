@@ -1,19 +1,48 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: aed9bd2c2f3c6f83a54981e0ddb92ca2_5f6512fed0d811f19fe7525400de85a5
-    ReservedCode1: r/G4kgDkAPdokYtNFw8Fv9/XPY+ic1NHUNLNTwJXK8yUqmQRHGxECPCcLIXqotVuIBR1JDL78hSLmmfgZkRU83sI6JaDCc039ZSgxZkbV5mdsBRB50IpzBQgUGCkakgR075uy6I3B0spiU3BcyzSoOpMPtleN0hrD14AHxJHaFMxDtStcCqcxVoNtLQ=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: aed9bd2c2f3c6f83a54981e0ddb92ca2_5f6512fed0d811f19fe7525400de85a5
-    ReservedCode2: r/G4kgDkAPdokYtNFw8Fv9/XPY+ic1NHUNLNTwJXK8yUqmQRHGxECPCcLIXqotVuIBR1JDL78hSLmmfgZkRU83sI6JaDCc039ZSgxZkbV5mdsBRB50IpzBQgUGCkakgR075uy6I3B0spiU3BcyzSoOpMPtleN0hrD14AHxJHaFMxDtStcCqcxVoNtLQ=
----
-
 # Changelog
 
-Versioning follows Semantic Versioning. Because the module is still pre-1.0, the minor
-number carries both new features and behaviour changes; `api` in META6.json is bumped only
-when the `DB` role contract is broken.
+Versioning follows Semantic Versioning, and 1.0.0 is the first release that commits to it:
+within 1.x, a patch release only fixes bugs, a minor release only adds functionality in a
+backwards-compatible way, and anything that breaks the documented public API waits for 2.0.
+`api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
+only when that contract itself changes, independently of the distribution version.
+
+## 1.0.0 - 2026-11-01
+
+First stable release. Nothing about query behaviour changed from 0.9.2 - what changes is
+what the version number promises.
+
+### Added
+
+* `LICENSE`, holding the Artistic License 2.0 that `META6.json` and the README already
+  named but the repository did not carry.
+* Distribution metadata a stable release is expected to have: `raku` (`6.d`),
+  `source-url`, `support` (source and bug tracker) and `tags`.
+* README *Stability* section: which modules are public API, which are internal, and what
+  the project promises about them.
+
+### Changed
+
+* `version` 0.9.2 -> 1.0.0. `api` is unchanged at `"1"`: the `DB` role contract did not
+  move, so this release is a stability statement, not a break.
+* The changelog preamble now describes post-1.0 semantics instead of the pre-1.0 rule that
+  a minor number carried behaviour changes too.
+* README *Status* no longer calls the driver "early": 0.9.2 was already feature-complete
+  for the scope 1.0 claims, tested by 16 files and 526 assertions across Windows and WSL.
+* The tested native library is named explicitly: libduckdb `v2.0.0-dev1` (shipped by
+  `Alien::Libduckdb:ver<1.1.0>`), guarded at load time by the 2.x check.
+
+### Fixed
+
+* Removed the AI-generation front matter and trailers that had been pasted into
+  `README.md`, `CHANGES.md`, `duckdb-perf-next-steps.md` and the two reports in `docs/`;
+  they were noise in a document set users are meant to read.
+* `HANDOFF.md` still described 0.9.1 and an older test count; its release conventions and
+  handover checklist now match 1.0.0.
+
+### Compatibility
+
+* 1.0.0 is a drop-in replacement for 0.9.2: no renamed or removed method, no changed
+  signature, no changed default. Code that ran on 0.9.2 runs on 1.0.0 unmodified.
 
 ## 0.9.2 - 2026-11-01
 
@@ -831,4 +860,3 @@ when the `DB` role contract is broken.
 
 * Initial NativeCall driver over the DuckDB C API: `DB` role, connections, prepared statements,
   all 2.0 result types rendered exactly like DuckDB's own `CAST(x AS VARCHAR)`.
-*（内容由AI生成，仅供参考）*

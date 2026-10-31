@@ -1,14 +1,3 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: aed9bd2c2f3c6f83a54981e0ddb92ca2_41362b1cd1ee11f1a301525400cd780f
-    ReservedCode1: eMrVMfbX7E9089goMdUPx+3M4jE+58f3fsNz1MdD13Le7y4Sn5cFu5xlvTiCwZE1VqofbTiEWOUnbmoaN0lQv5vQhe3Sxkfi7bUDuLt6Jr9TempYj+B2DLX/Gs7caEO6OkDb9GWkzpWtp2SXAGtm8jzzHXW7ZwwF//QH0Rb6ZQ3SRs9a6ngTt2ISKwI=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: aed9bd2c2f3c6f83a54981e0ddb92ca2_41362b1cd1ee11f1a301525400cd780f
-    ReservedCode2: eMrVMfbX7E9089goMdUPx+3M4jE+58f3fsNz1MdD13Le7y4Sn5cFu5xlvTiCwZE1VqofbTiEWOUnbmoaN0lQv5vQhe3Sxkfi7bUDuLt6Jr9TempYj+B2DLX/Gs7caEO6OkDb9GWkzpWtp2SXAGtm8jzzHXW7ZwwF//QH0Rb6ZQ3SRs9a6ngTt2ISKwI=
----
-
 # DB::DuckDB 性能再优化评估：瓶颈定位与 API 形态选择
 
 环境：Windows 11 / Rakudo Star 2026.09 / DuckDB **v2.0.0-dev1**（Alien::Libduckdb 自编译）
@@ -667,5 +656,3 @@ raku -Ilib tools/perf/probe-dec-enum.raku 1000000
 因此 25k 行的小结果不会被线程开销吃掉，百万行才铺开。`DB_DUCKDB_NO_COLUMN_PARALLEL=1`
 整进程关闭默认，`:degree` 仍可单独收紧。`t/08-parallel.rakutest` 31 项覆盖默认开、
 显式关、环境变量关、行数阈值四条路径。
-
-*（内容由AI生成，仅供参考）*

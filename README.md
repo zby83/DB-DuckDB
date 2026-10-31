@@ -1,18 +1,3 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: aed9bd2c2f3c6f83a54981e0ddb92ca2_724505c8d20d11f1a301525400cd780f
-    ReservedCode1: +vogNlngeEVl+qTqK/yJWEuRr0Yi3GbPewXpIrYdE7fphOtJMnw7Bsvdt0fRAAmI7Tk9PFbBoyB1GBgIvZfjx/8rz+wG3EERtW58s34+tFY/J6lRadSdGpNUTj3rfOxTRA+sj/4fssBIK4joEoBwBowmt4QJsLFB6ElGgCALccVYFkDCQjQ1lZ+f5fc=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: aed9bd2c2f3c6f83a54981e0ddb92ca2_724505c8d20d11f1a301525400cd780f
-    ReservedCode2: +vogNlngeEVl+qTqK/yJWEuRr0Yi3GbPewXpIrYdE7fphOtJMnw7Bsvdt0fRAAmI7Tk9PFbBoyB1GBgIvZfjx/8rz+wG3EERtW58s34+tFY/J6lRadSdGpNUTj3rfOxTRA+sj/4fssBIK4joEoBwBowmt4QJsLFB6ElGgCALccVYFkDCQjQ1lZ+f5fc=
----
-
-
-
-
-
 # DB::DuckDB
 
 A DuckDB driver for Raku's [DB](https://raku.land/zef:raku-community-modules/DB) interface,
@@ -43,7 +28,8 @@ for $db.query('select * from foo').hashes -> %row {
 
 ## Status
 
-Early but working. Implemented and covered by tests:
+1.0.0. Everything below is implemented and covered by tests. The query path has not
+changed since 0.9.2 - 1.0 adds the packaging and the compatibility promise, not features:
 
 * driver: `new`, `connect`, `query`, `execute`, `close`, `library-version`
 * connection: `prepare`, `prepare-nocache`, `query`, `execute`, `begin`, `commit`, `rollback`, `ping`, `finish`
@@ -70,6 +56,32 @@ round; the whole suite now runs flat across hundreds of rounds.
 
 Not implemented (yet): callbacks/UDFs, extension loading, and anything that needs a by-value
 struct return (see *Design notes*).
+
+## Stability
+
+1.0.0 freezes the documented surface for the 1.x series: a patch release fixes bugs, a
+minor release adds functionality without breaking what exists, and anything that breaks
+the public API waits for 2.0. `api` in `META6.json` stays `"1"` while the `DB` role
+contract is unbroken and moves independently of the distribution version.
+
+**Public API, covered by that promise**
+
+* `DB::DuckDB`, `DB::DuckDB::Connection`, `DB::DuckDB::Statement`, `DB::DuckDB::Result`,
+  `DB::DuckDB::Appender`, `DB::DuckDB::ColumnView`, `DB::DuckDB::TextColumn`,
+  `DB::DuckDB::Chunk`, `DB::DuckDB::Parquet`, `DB::DuckDB::Arrow` and
+  `DB::DuckDB::Error`, with the methods listed under *Status*.
+* The switches documented in *Environment switches*: their names and meanings are part of
+  1.x. A switch may gain values and may be documented later than it appears in code, but it
+  will not be renamed or dropped before 2.0.
+* The `DB` role contract.
+
+**Internal, no promise, may change in any release**
+
+* `DB::DuckDB::Native`, `DB::DuckDB::Bridge`, `DB::DuckDB::Decoder`,
+  `DB::DuckDB::VarcharShim`, `DB::DuckDB::ArrowShim`, `DB::DuckDB::ShimCache` and the
+  `resources/*.c` shim sources. They are listed in `provides` only because Rakudo needs
+  them on disk. Their `SHIM-ABI` number is what keeps a library cached by an older release
+  from being reused: a bump forces a rebuild.
 
 ## Requirements
 
@@ -707,7 +719,4 @@ No `prove` harness is required -- each file is a standalone `Test` script.
 
 ## License
 
-Artistic-2.0
-*（内容由AI生成，仅供参考）*
-*（内容由AI生成，仅供参考）*
-*（内容由AI生成，仅供参考）*
+Artistic-2.0 - the full text is in [LICENSE](LICENSE).

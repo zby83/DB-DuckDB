@@ -1,16 +1,3 @@
----
-AIGC:
-    Label: "1"
-    ContentProducer: 001191440300708461136T1XGW3
-    ProduceID: aed9bd2c2f3c6f83a54981e0ddb92ca2_859ce81fcdfb11f18de0525400de85a5
-    ReservedCode1: VpKZQakJYm5zzK0x61t8RtMK9K0dHERAw+4m8PICPq4eqW//KkGtHIfa8fU93ZZ15WkjdKv5pV2USIyUoWcY7d/GfCAj9CUgHMEZTO8N3N8ze8zQuDJISNtFTyp5NRR8AjuUpm7dQVTSSqF3cSBydhJtU2M9ov6jEkqvGPsXheimlKw12nhzvHJn3L0=
-    ContentPropagator: 001191440300708461136T1XGW3
-    PropagateID: aed9bd2c2f3c6f83a54981e0ddb92ca2_859ce81fcdfb11f18de0525400de85a5
-    ReservedCode2: VpKZQakJYm5zzK0x61t8RtMK9K0dHERAw+4m8PICPq4eqW//KkGtHIfa8fU93ZZ15WkjdKv5pV2USIyUoWcY7d/GfCAj9CUgHMEZTO8N3N8ze8zQuDJISNtFTyp5NRR8AjuUpm7dQVTSSqF3cSBydhJtU2M9ov6jEkqvGPsXheimlKw12nhzvHJn3L0=
----
-
-
-
 # Raku `DB` 模块接口契约逐字报告
 
 > 目标：为新建 `DB::DuckDB` 驱动提供照抄级接口基线。
@@ -952,5 +939,3 @@ C:\rakudo\share\perl6\site\sources\FF81D543D88B162772D20C1D6C6440917214D568   DB
 C:\rakudo\share\perl6\site\sources\9B24C886DDC4C9876CE29796855AA99DF64B28AF   DB/SQLite/Result.rakumod
 C:\rakudo\share\perl6\site\sources\87AE851FDD0C59A12264F4E093BEB86F2639B27C   DB/SQLite/Native.rakumod
 ```
-*（内容由AI生成，仅供参考）*
-*（内容由AI生成，仅供参考）*
