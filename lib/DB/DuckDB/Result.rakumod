@@ -1407,11 +1407,19 @@ class DB::DuckDB::Result does DB::Result
     #| back in chunk order: values stay in row order and the result is
     #| identical to the serial one.
     #|
+    #| Decoding several columns at once is the default: the work is pure
+    #| reads, the split is free, and the serial path is left with a single
+    #| core.  Turn it off with :!parallel or DB_DUCKDB_NO_COLUMN_PARALLEL=1.
+    #|
     #| :degree caps the worker count (defaults to DB_DUCKDB_DEGREE, else the
-    #| core count).  Only a materialised, untouched result can be split:
-    #| streaming results and results that were already read fall back to the
-    #| serial path, as does anything below 20_000 rows.
-    method column-arrays(Bool :$parallel = False, Int :$degree = 0 --> List)
+    #| core count), further capped so that no worker gets fewer than
+    #| 20_000 rows to decode: eight threads over a 25_000-row result spend
+    #| more time starting than working.  Only a materialised, untouched
+    #| result can be split -- streaming results and results that were
+    #| already read fall back to the serial path, as does anything below
+    #| 20_000 rows.
+    method column-arrays(Bool :$parallel = !%*ENV<DB_DUCKDB_NO_COLUMN_PARALLEL>,
+                         Int :$degree = 0 --> List)
     {
         my @cols;
         for ^$!columns { @cols.push: [] }
@@ -1441,6 +1449,12 @@ class DB::DuckDB::Result does DB::Result
         return False if $ncols < 1;
 
         my int $nt = $degree > 0 ?? $degree !! cpu-count();
+        # Adaptive: every worker should have at least PARALLEL-MIN-ROWS rows
+        # of its own, otherwise thread setup and the stitch-up copies cost
+        # more than the decode they save.
+        my int $by-rows = ($total div PARALLEL-MIN-ROWS).Int;
+        $by-rows = 1 if $by-rows < 1;
+        $nt = $by-rows if $by-rows < $nt;
         $nt = $ncols if $nt > $ncols && $ncols > 1;
         return False if $nt < 2;
 

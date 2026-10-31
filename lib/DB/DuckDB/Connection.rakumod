@@ -470,6 +470,29 @@ class DB::DuckDB::Connection does DB::Connection
     # CREATE TEMP TABLE plus a DROP before the first row is even loaded.
     my constant STAGING-MIN-ROWS = 32;
 
+    # Rows per appender flush when filling a staging table.  One appender
+    # that flushes 128Ki rows or more inside an explicit transaction leaves
+    # the TEMP table unreadable for the rest of that transaction: the replay
+    # `INSERT ... SELECT` reports 0 rows and inserts nothing, with no error.
+    # A fresh appender every 64Ki rows keeps the load correct, and costs
+    # nothing measurable.
+    my constant STAGE-CHUNK = 65_536;
+
+    #| Fill the staging table with `@rows`, one appender per chunk.
+    method !stage-load(Str $name, @rows, @order --> Int)
+    {
+        my int $total = @rows.elems;
+        my int $done  = 0;
+        my int $i     = 0;
+        while $i < $total {
+            my $take = ($total - $i) min STAGE-CHUNK;
+            my $ap = self.appender($name);
+            $done += self!append-rows-via-appender($ap, @rows[$i ..^ $i + $take], @order);
+            $i += $take;
+        }
+        $done;
+    }
+
     #| Describe how an ON CONFLICT batch can be served by the staging table.
     #| Returns an empty Hash when the batch has to stay on the
     #| prepared-statement path.
@@ -486,10 +509,20 @@ class DB::DuckDB::Connection does DB::Connection
         return $plan if $tail ~~ m:i{ ^ on \s+ conflict <|w> <-[;]>*? do \s+ nothing \s* $ };
 
         # DO UPDATE is applied once per key by the bulk INSERT ... SELECT but
-        # once per *row* by the prepared path.  Both agree only while the
-        # batch holds no duplicate key, and only an explicit conflict target
-        # says which columns form that key -- `ON CONSTRAINT` names a
-        # constraint we would have to look up, so it stays on the slow path.
+        # once per *row* by the prepared path.  Both agree while the batch
+        # holds no duplicate key, and disagree once it does: the prepared path
+        # updates the same row twice, the bulk one only once.  The last write
+        # wins in both cases, so a batch with duplicates is not rejected -- it
+        # is de-duplicated on the conflict key first (see `key-pos` below),
+        # which is what the replay would have collapsed it to anyway.
+        #
+        # The conflict target is either an explicit column list or a
+        # constraint name; `ON CONSTRAINT` is resolved against the catalogue
+        # because the batch cannot be replayed without knowing its columns.
+        # NOTE: `ON CONSTRAINT <name>` is not implemented by DuckDB itself --
+        # the engine refuses the statement before any rows are looked at, so
+        # there is nothing to stage and the caller gets the same error from
+        # the prepared path.
         my $m = $tail.match(rx:i{ ^ on \s+ conflict \s* \( (<-[()]>+) \) \s+ do \s+ update <|w> });
         return Hash unless $m;
 
@@ -507,15 +540,12 @@ class DB::DuckDB::Connection does DB::Connection
             return Hash unless %pos{$key}:exists;
             @idx.push(%pos{$key});
         }
+        return Hash unless @idx.elems;
 
-        my %seen;
-        for @rows -> $row {
-            my @vals = row-values($row);
-            # `.raku` keeps 1 and '1' apart; stringifying would not.
-            my $key = @idx.map({ @vals[$_] }).raku;
-            return Hash if %seen{$key}++;
-        }
-
+        # Hand the key positions over: the rows are replayed by a single
+        # INSERT ... SELECT, so they have to be collapsed to one row per key
+        # first, and only the staging load knows whether that is needed.
+        $plan<key-pos> = @idx.List;
         return $plan;
     }
 
@@ -553,10 +583,40 @@ class DB::DuckDB::Connection does DB::Connection
                     @rows)
                 unless $ap.defined;
 
-        self!append-rows-via-appender($ap, @rows,
-            $plan<identity> ?? () !! $plan<order>.List);
+        $ap.free;   # probe only: the batch is loaded in chunks below.
 
-        self.execute("insert into {$table} ({$cols}) select {$cols} from {$name} {$tail}");
+        self!stage-load($name, @rows, $plan<identity> ?? () !! $plan<order>.List);
+
+        # One replay statement for the whole batch.  When the statement keys
+        # the conflict on a column set, rows that share a key are collapsed
+        # here rather than in Raku: the prepared path would update the same
+        # row once per duplicate, the replay only once, and the last row of a
+        # group is the one that survives both.  `rowid` is the staging table's
+        # insertion order, so `order by rowid desc` picks that last row; rows
+        # with a NULL in any key column are exempt, because a UNIQUE
+        # constraint lets NULLs repeat and SQL would insert every one.
+        my $src = "select {$cols} from {$name}";
+        my $kp = $plan<key-pos>;
+        if $kp.defined && $kp.List.elems {
+            my @key-cols = $kp.List.map({ '"' ~ $plan<cols>[$_].subst('"', '""', :g) ~ '"' });
+            my $any-null = '(' ~ @key-cols.map({ "{$_} is null" }).join(' or ') ~ ')';
+
+            # The window costs about a third of the replay, so it is only
+            # built when the batch really repeats a key: probe first, and
+            # leave NULL keys out of the probe because they never collapse.
+            my $repeats = self.query(
+                "select 1 from {$name} where not {$any-null} "
+              ~ "group by {@key-cols.join(', ')} having count(*) > 1 limit 1").array;
+
+            if $repeats.elems {
+                $src = "select {$cols} from (select {$cols}, "
+                     ~ "case when {$any-null} then 1 else row_number() over "
+                     ~ "(partition by {@key-cols.join(', ')} order by rowid desc) end "
+                     ~ "as __db_duckdb_rn from {$name}) where __db_duckdb_rn = 1";
+            }
+        }
+
+        self.execute("insert into {$table} ({$cols}) {$src} {$tail}");
     }
 
     #| Insert many rows through DuckDB's appender (falls back to a prepared

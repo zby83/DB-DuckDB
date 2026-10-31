@@ -15,6 +15,58 @@ Versioning follows Semantic Versioning. Because the module is still pre-1.0, the
 number carries both new features and behaviour changes; `api` in META6.json is bumped only
 when the `DB` role contract is broken.
 
+## 0.9.2 - 2026-11-01
+
+### Added
+
+* **`TextColumn.slice($from, $count?)`: a row window over a text column that
+  copies nothing.** The view borrows the parent's payload buffer and its three
+  tables and only carries a start row, so `slice` costs one small object
+  whatever the column size -- a thousand 100k-row slices of a million-row
+  column take 23 ms in total. `elems`, `at`, `to-list`, `bytes-at`,
+  `byte-size` and `is-slice` all read through the window; `.bytes` still
+  returns the whole parent payload, which is documented on the method rather
+  than silently trimmed, because trimming it would be the copy the view exists
+  to avoid. Slices of slices compose (the start rows add), a window that runs
+  past the column end raises instead of reading past the table, and a NULL
+  inside the window still answers `Any` from `at` / `to-list`.
+
+### Changed
+
+* **A duplicate key inside an `execute-many` batch no longer drops that batch
+  back to one prepared execution per row.** `ON CONFLICT ... DO UPDATE` is
+  applied once per key by the bulk replay and once per *row* by the prepared
+  path; the two agree as long as the batch holds no repeated key. Rather than
+  refusing those batches, the staging load now collapses each key group to its
+  last row (`row_number() over (partition by <keys> order by rowid desc)`),
+  which is the row the prepared path would have left behind, and rows with a
+  NULL in any key column are exempt because a UNIQUE constraint lets NULLs
+  repeat. The window costs about a third of the replay, so a probe runs first
+  and the window is only built when the batch really repeats a key. A 200k-row
+  upsert batch with unique keys stages in 1.2 s; `ON CONSTRAINT <name>` still
+  takes the prepared path, but only because DuckDB itself refuses that clause
+  before any row is looked at. `t/05-appender.rakutest` grows to 51 assertions
+  (duplicate keys, NULL keys, a 140k batch across the 128 Ki flush boundary).
+* **`column-arrays` decodes in parallel by default** when the result is
+  materialised and large enough to pay for the threads, and the worker count
+  now adapts to the result instead of always taking the core count: a worker
+  is only used if it gets at least 20k rows, so a 25k-row result stays on one
+  thread while a million-row one spreads over the pool. One million rows by
+  seven columns: 8.0 s serial, 4.6 s parallel. `:!parallel` still forces the
+  serial path, and `DB_DUCKDB_NO_COLUMN_PARALLEL=1` turns the default off for a
+  whole process (both covered in `t/08-parallel.rakutest`, 31 assertions).
+
+### Notes
+
+* **`TextColumn.build` stays single-threaded, on measurement.** The build was
+  split into spans and run on the worker pool in this cycle; eight workers
+  moved two million 200-byte rows from 355 ms to 320 ms (1.1x), were level at
+  one million, and were *slower* than one thread on a narrow payload. Both passes are almost entirely
+  inside the shim, and MoarVM runs one native call per process at a time, so
+  the fan-out bought nothing but two span planners and a promise dance -- it
+  was removed again. The measured cost is one `Buf` allocation and one copy
+  per chunk: a million 40-byte strings build in 67 ms.
+
 ## 0.9.1 - 2026-10-31
 
 ### Added

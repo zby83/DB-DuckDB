@@ -198,6 +198,7 @@ t/01..16-*.rakutest                测试，16 个，可单独 raku 运行
 | DECIMAL 用纯 Raku 定点渲染 | 搬进 C | 纯 Raku 单值格式化 1.71 µs > DuckDB 自己格式化 1.19 µs；在 Raku 里逐值拼十进制文本注定输 |
 | 写入路径继续压（P3） | 主动搁置 | 收益不抵复杂度，Appender 已比多值 INSERT 快 19.5× |
 | VARCHAR 批量造 `Str` | 暂不做（0.9.0 绕开） | 判定线是 <0.4 µs/值，实测未达；改用 `TextColumn` 提供不走 `Str` 的出口（§8.6） |
+| `TextColumn` 构建多线程化 | 否决（0.9.2 实测后回退） | MoarVM 每进程只跑一个 NativeCall，8 线程最多 1.1×，窄载荷反而更慢；详见 §8.11 |
 
 ---
 
@@ -323,7 +324,7 @@ stub，且 VM 不回收**。实测：release 指针在所有 chunk 上是同一�
 实测（1M 行 VARCHAR(40)，Windows，best-of-3）：
 | 出口 | 耗时 |
 |---|---:|
-| `column-view($i).text` 构建 | **156 ms** |
+| `column-view($i).text` 构建 | **67 ms**（0.9.2 复测；0.9.0 首发时记 156 ms） |
 | 同列 `to-list` | 1 910 ms（整窗解码；逐行 3 910 ms） |
 | `byte-size` | 41,896,900 |
 
@@ -359,15 +360,55 @@ TIMESTAMP 用 `DateTime.new($secs[, timezone => 0])`，`floor-div` 保证 1970 �
 
 判定规则（改之前必读）：
 - `DO NOTHING` 恒可暂存：跳过一行在「逐行」与「一次性」两种语义下结果相同（含批内重复键）。
-- `DO UPDATE` 只在**显式冲突目标** `ON CONFLICT (cols) DO UPDATE` 且**批内无重复键**时暂存：
-  批量 `INSERT ... SELECT` 对同一键只应用一次 `DO UPDATE`，逐行路径是每行一次（末值胜）。
-  批内键重复时用 `.raku` 拼键值（`1` 与 `'1'` 要区分开），重复即回落逐行。
-- `ON CONSTRAINT`、`RETURNING`、表达式、子查询、窄批次一律走原来的逐行路径。
+- `DO UPDATE` 只在**显式冲突目标** `ON CONFLICT (cols) DO UPDATE` 时暂存：批量 `INSERT ... SELECT`
+  对同一键只应用一次 `DO UPDATE`，逐行路径是每行一次（末值胜）。0.9.2 起批内重复键不再回落逐行，
+  而是在回放里先折叠成每键一行（`row_number() over (partition by keys order by rowid desc) = 1`，
+  `rowid` 是暂存表的插入顺序，取末行即逐行路径的末值胜）；键列含 NULL 的行整组豁免（UNIQUE 允许
+  NULL 重复）。窗口约占回放时间的三分之一，所以先 `group by keys having count(*)>1` 探一次，
+  真重复才建窗口。
+- `ON CONSTRAINT`、`RETURNING`、表达式、子查询、窄批次一律走原来的逐行路径（`ON CONSTRAINT`
+  是 DuckDB 自己不支持的子句，计划阶段就报错，没有可暂存的东西）。
 - 语义差异（有意接受）：批量回放里同一语句的多行对同一目标的 `DO UPDATE` 只发生一次。
 
 实测（Windows，单进程，含建表开销）：20k 行 55.6 s → 0.25 s；100k 行 245.7 s → 0.69 s。
 `t/05-appender.rakutest` 增 14 条断言（DO NOTHING 计数与 DEFAULT 保留、全重复 0 行、临时表清理、
 DO UPDATE、批内重复键末值胜、失败回滚无残留、列序置换）。
+
+### 8.9 `TextColumn.slice` 零拷贝子视图 —— 0.9.2 已完成
+`slice($from, $count?)` 返回同类的另一个 `TextColumn`：共享父列的 `Buf` 与三张表，只多记一个起始行
+（`$!row0`），所以代价与父列大小无关。实测在 1M 行父列上取 1000 次 10 万行切片共 23 ms（≈23 µs/次）。
+
+边界语义（改之前必读）：
+- 越界抛异常（`slice start 20000 is out of range 0..10000`），不静默裁剪；`$count` 省略表示到末尾。
+- `.bytes` **仍返回整个父载荷**（裁剪就是视图要避免的那次拷贝），`.byte-size` 返回窗口自身跨度；
+  这个方法头上的文档写了这一点，不要"顺手"改成裁剪版。
+- 子切片再切片起始行相加，`is-slice` 恒 True；窗口内 NULL 在 `at` / `to-list` 仍读作 `Any`。
+- `t/16-text-column.rakutest` 63 条（原 45 条 + slice 的窗口 / 尾窗 / 空窗 / 越界 / 叠加 / NULL）。
+
+### 8.10 `column-arrays` 默认并行 + 自适应线程数 —— 0.9.2 已完成
+签名改为 `Bool :$parallel = !%*ENV<DB_DUCKDB_NO_COLUMN_PARALLEL>`，即**默认开**；
+worker 数不再恒等于核心数，而是 `min(上限, 核心数, $total div PARALLEL-MIN-ROWS)`，
+`PARALLEL-MIN-ROWS = 20_000`，所以 25k 行的小结果仍走串行（线程开销会吃掉收益），百万行才铺开。
+
+实测：1M 行 × 7 列 8.0 s → 4.6 s（1.8×），结果与串行逐值一致。开关三条路径都测了：
+默认开、`:!parallel` 强制关、`DB_DUCKDB_NO_COLUMN_PARALLEL=1` 整进程关（`t/08` 31 条）。
+
+### 8.11 `TextColumn` 并行构建 —— 做了、测了、删了
+本版曾按「byte-size 切块并行」改过 `build`（`!worker-cap` / `!sizing-spans` / `!spans` 三个辅助方法
++ 两处 promise 扇出），实测**没有收益**，代码已整体回退为单线程：
+
+| 载荷 | 1 线程 | 8 线程 |
+|---|---:|---:|
+| 1M × 20B | 51 ms | 50 ms |
+| 1M × 40B | 67 ms | 66 ms（4 线程 94 ms，更慢） |
+| 1M × 200B | 196 ms | 199 ms |
+| 2M × 200B | 355 ms | 320 ms（唯一一次正收益，1.1×） |
+
+原因：两个 pass 几乎全在 shim 内，而 **MoarVM 每进程同时只跑一个 NativeCall**，worker 只是排队等锁，
+额外付出线程调度开销。别再试第二次，除非换到能真正并行跑 native 的运行时。
+真要再快只有减少拷贝次数（例如直接读 string_t 布局），不是加线程。
+
+---
 
 ## 9. 复核命令
 

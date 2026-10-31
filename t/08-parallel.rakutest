@@ -2,8 +2,8 @@ use Test;
 use lib 'lib';
 use DB::DuckDB;
 
-# Parallel whole-result decode: column-arrays(:parallel) must produce exactly
-# the arrays the serial path produces.  Covered here: wide results (one column
+# Parallel whole-result decode: it is what column-arrays() does by default,
+# and it must produce exactly the arrays the serial path produces.  Covered here: wide results (one column
 # per worker), a single fat column (one column split across chunk spans, then
 # stitched back together), an explicit worker cap, results below the parallel
 # threshold, and results that cannot be split at all (streaming, partially
@@ -30,7 +30,7 @@ my $sql = 'SELECT b, i, d, v, nul, dec3, flag FROM p ORDER BY b';
 
 sub serial-of($sql --> List) {
     my $r = $conn.query($sql);
-    my @c = $r.column-arrays;
+    my @c = $r.column-arrays(:!parallel);
     $r.finish;
     @c;
 }
@@ -119,6 +119,48 @@ for 'v', 'b', 'dec3' -> $col {
     my @p2 = $r2.column-arrays(:parallel);
     $r2.finish;
     is-deeply @p2, @p1, 'repeated parallel runs agree';
+}
+
+# Decoding in parallel is the default: the bare call must agree with the
+# serial one, and :!parallel must still be honoured.
+{
+    my $r = $conn.query($sql);
+    my @got = $r.column-arrays;
+    is-deeply @got, @ref, 'column-arrays() defaults to the parallel path';
+    $r.finish;
+
+    my $r2 = $conn.query($sql);
+    my @ser = $r2.column-arrays(:!parallel);
+    is-deeply @ser, @ref, ':!parallel still selects the serial path';
+    $r2.finish;
+}
+
+# DB_DUCKDB_NO_COLUMN_PARALLEL=1 turns the default off without touching code.
+{
+    my $old = %*ENV<DB_DUCKDB_NO_COLUMN_PARALLEL>;
+    %*ENV<DB_DUCKDB_NO_COLUMN_PARALLEL> = '1';
+    LEAVE %*ENV<DB_DUCKDB_NO_COLUMN_PARALLEL> = $old;
+
+    my $r = $conn.query($sql);
+    my @got = $r.column-arrays;
+    is-deeply @got, @ref, 'DB_DUCKDB_NO_COLUMN_PARALLEL=1 keeps the serial path';
+    $r.finish;
+
+    my $r2 = $conn.query($sql);
+    my @forced = $r2.column-arrays(:parallel);
+    is-deeply @forced, @ref, 'but an explicit :parallel still wins';
+    $r2.finish;
+}
+
+# Just above the row threshold the worker count is capped by the row budget,
+# not by the core count: the answer must still be the serial one.
+{
+    my $near = "SELECT b, i, d, v FROM p ORDER BY b LIMIT 25_000";
+    my @want = serial-of($near);
+    my $r = $conn.query($near);
+    my @got = $r.column-arrays;
+    is-deeply @got, @want, 'a 25k-row result still lands on the serial answer';
+    $r.finish;
 }
 
 done-testing;

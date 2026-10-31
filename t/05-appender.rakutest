@@ -2,7 +2,7 @@
 use lib 'lib';
 use DB::DuckDB;
 
-plan 44;
+plan 51;
 
 # ---------------------------------------------------------------- helpers
 sub count-rows($db, Str $table --> Int) {
@@ -188,9 +188,10 @@ sub count-rows($db, Str $table --> Int) {
         'and every staged row was applied';
 }
 
-# Duplicate keys inside the batch make the bulk replay lossy (the INSERT ...
-# SELECT applies DO UPDATE once per key, not once per row), so those batches
-# have to stay on the prepared path -- last row still wins.
+# Duplicate keys inside the batch: the replay collapses them on the conflict
+# key, so the batch stays on the staging path and answers one change per
+# *key*; the last row of each group is the one that survives, exactly as it
+# would row by row.
 {
     my $db = DB::DuckDB.new;
     $db.execute('create table st2 (i integer primary key, s varchar)');
@@ -199,9 +200,37 @@ sub count-rows($db, Str $table --> Int) {
     @rows.push((0, 'first'), (0, 'last'));
 
     is $db.execute-many('insert into st2(i, s) values (?, ?) on conflict (i) do update set s = excluded.s', @rows),
-        34, 'a batch with duplicate keys still reports one change per row';
+        32, 'a batch with duplicate keys reports one change per key';
     is $db.query('select s from st2 where i = 0').value.Str, 'last',
-        'and keeps the prepared path, so the last row wins';
+        'and the last row of a duplicate group wins';
+    is count-rows($db, 'st2'), 32, 'the duplicates did not add rows';
+    is $db.query("select count(*) from duckdb_tables() where table_name like '__db_duckdb_stage%'").value.Int,
+        0, 'the staging table is dropped again';
+}
+
+# A NULL in a conflict key never collapses: a UNIQUE constraint lets NULLs
+# repeat, so both rows have to survive the replay.
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table st2n (i integer, s varchar, unique (i))');
+
+    is $db.execute-many('insert into st2n(i, s) values (?, ?) on conflict (i) do update set s = excluded.s',
+        ((Any, 'a'), (Any, 'b'), (1, 'c'), (1, 'd'))), 4, 'NULL keys are not de-duplicated';
+    is count-rows($db, 'st2n'), 3, 'so both NULL rows stay (plus one keyed row)';
+    is $db.query('select s from st2n where i = 1').value.Str, 'd', 'while the keyed duplicate still collapses';
+}
+
+# A single appender flush of 128Ki rows or more inside a transaction leaves
+# the TEMP staging table unreadable -- the replay then inserts nothing, with
+# no error -- so the load is chunked.  This batch crosses that boundary.
+{
+    my $db = DB::DuckDB.new;
+    $db.execute('create table st2b (i bigint primary key, s varchar)');
+
+    my @rows = (0..139_999).map({ ($_, "v$_") }).List;
+    is $db.execute-many('insert into st2b(i, s) values (?, ?) on conflict (i) do update set s = excluded.s', @rows),
+        140_000, 'a batch past the 128Ki appender-flush boundary is applied';
+    is count-rows($db, 'st2b'), 140_000, 'every row of it landed';
 }
 
 # A failure halfway through a staged batch must not leave rows behind.

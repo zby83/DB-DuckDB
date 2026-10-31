@@ -63,6 +63,11 @@ has $!lens;        # CArray[uint32]
 has $!nulls;       # CArray[uint8]
 has Bool $!has-nulls = False;
 
+# First row of this view inside `$!offs` / `$!lens` / `$!nulls`.  A slice
+# shares the parent's payload and tables and only moves this number, so
+# slicing a TEXT column never copies bytes.
+has Int $!row0 = 0;
+
 #| Build a TextColumn from a column of a materialised result.
 #|
 #| `@chunks` are the owned chunk handles, `@rows` the row count of each, and
@@ -83,6 +88,13 @@ method build(Int :$index!, Int :$elems!, Int :$tid!, Str :$type,
     # answers that from the vector alone (out = NULL is a sizing pass), so
     # the destination buffer can be allocated exactly once for the column
     # instead of once per chunk and then concatenated.
+    #
+    # Threads were tried here and are not worth it.  Both passes are almost
+    # entirely time inside the shim, and MoarVM runs one native call at a
+    # time per process, so eight workers moved a 1M-row build from 355 ms to
+    # 320 ms (1.1x) while adding two span planners and a fan-out.  A wide
+    # payload is bandwidth bound and a narrow one is not worth the setup:
+    # the single copy below is what the hardware allows.
     my @need;
     my uint64 $total = 0;
     my Bool $any-validity = False;
@@ -128,8 +140,8 @@ method build(Int :$index!, Int :$elems!, Int :$tid!, Str :$type,
     # cannot be sliced that way -- C numbers a chunk's payloads from 0 -- so
     # $byte-base is handed over and added to each entry in C, where it costs
     # a store per row instead of a ~0.5 s per million Raku-level fixup.
-    my uint64 $row-base  = 0;
     my uint64 $byte-base = 0;
+    my uint64 $row-base  = 0;
     for ^$nchunks -> int $s {
         my uint64 $n = @rows[$s];
         next if $n == 0;
@@ -219,20 +231,23 @@ method !from-values(Int :$index!, Int :$elems!, Int :$tid!, Str :$type,
 
 submethod BUILD(Int :$!elems!, Int :$!tid!, Str :$!type, :$!result,
                 Buf :$!buf!, :$!offs!, :$!lens!, :$!nulls!,
-                Bool :$has-nulls = False)
+                Bool :$has-nulls = False, Int :$row0 = 0)
 {
     $!has-nulls = $has-nulls;
+    $!row0      = $row0;
 }
 
 #| The payload bytes of the whole column, back to back.  Borrowed, not a
 #| copy: do not modify it, and treat it as read-only while the view lives.
 method bytes(--> Buf) { $!buf }
 
-#| Byte offset of row `$i` inside `.bytes`.
-method offset(Int $i --> Int) { $!offs[$i].Int }
+#| Byte offset of row `$i` inside `.bytes`.  Always an absolute position in
+#| the shared payload, which is what lets `.bytes-at` work unchanged on a
+#| slice: only the table lookup is shifted.
+method offset(Int $i --> Int) { $!offs[$i + $!row0].Int }
 
 #| Byte length of row `$i` (0 for NULL and for the empty string).
-method length(Int $i --> Int) { $!lens[$i].Int }
+method length(Int $i --> Int) { $!lens[$i + $!row0].Int }
 
 #| The offset table itself: one uint64 per row, borrowed, read only.  A hot
 #| loop reading `$t.offset-buffer[$i]` skips the per-row method dispatch that
@@ -250,7 +265,7 @@ method null-buffer(--> Mu) { $!nulls }
 #| True when row `$i` is a SQL NULL.
 method is-null(Int $i --> Bool)
 {
-    $!has-nulls && $!nulls[$i] != 0;
+    $!has-nulls && $!nulls[$i + $!row0] != 0;
 }
 
 #| The bytes of row `$i` as a Buf slice -- no UTF-8 decode, no Str.
@@ -301,17 +316,21 @@ method to-list(--> List)
         return @out.List;
     }
 
+    # `$!row0` shifts the slice onto its parent's tables, so the window loop
+    # keeps its own count and reads rows as `$!row0 + local index`.
+    my uint64 $base = $!row0;
+
     # Rows are laid out back to back in $buf, so a window is a byte range
     # that begins and ends between rows and can be decoded on its own: a
     # slice never splits a UTF-8 sequence.
     my uint64 $win = 8 * 1024 * 1024;
     my uint64 $i   = 0;
     while $i < $n {
-        my uint64 $from = $!offs[$i];
+        my uint64 $from = $!offs[$base + $i];
         my uint64 $j    = $i;
         my uint64 $to   = $from;
         while $j < $n && ($to - $from) < $win {
-            $to += $!lens[$j];
+            $to += $!lens[$base + $j];
             $j++;
         }
 
@@ -322,9 +341,9 @@ method to-list(--> List)
             # One Str per window, one Str per non-empty row.
             my uint64 $p = 0;
             loop (my uint64 $k = $i; $k < $j; $k++) {
-                my uint32 $l = $!lens[$k];
+                my uint32 $l = $!lens[$base + $k];
                 if $l == 0 {
-                    @out.push: ($nulls && $!nulls[$k] != 0) ?? Any !! '';
+                    @out.push: ($nulls && $!nulls[$base + $k] != 0) ?? Any !! '';
                 }
                 else {
                     @out.push: $s.substr($p, $l);
@@ -340,19 +359,50 @@ method to-list(--> List)
     @out.List;
 }
 
-#| Total payload byte count across the column (NULLs and empty strings 0).
-method byte-size(--> Int) { $!buf.elems }
+#| Payload bytes this column spans (NULLs and empty strings 0).  For a slice
+#| that is the bytes of its own rows, not those of the parent it borrows.
+method byte-size(--> Int)
+{
+    return 0 if $!elems == 0;
+    my Int $k = $!row0 + $!elems - 1;
+    ($!offs[$k].Int + $!lens[$k].Int) - $!offs[$!row0].Int;
+}
 
 #| Number of non-NULL values.
 method count(--> Int)
 {
     return $!elems unless $!has-nulls;
     my Int $c = 0;
-    for ^$!elems -> int $i { $c++ unless $!nulls[$i] }
+    for ^$!elems -> int $i { $c++ unless self.is-null($i) }
     $c;
 }
 
+#| Rows `$from ..^ $from + $count` of this column as another TextColumn.
+#| Nothing is copied: the new object borrows the same payload Buf and the
+#| same offset/length/NULL tables and starts at its parent's row `$from`,
+#| so slicing a million-row column costs one small object.  `.bytes` on the
+#| result still returns the whole parent payload -- use `.at` / `.to-list`
+#| to read through the view, or `.byte-size` for its own extent.
+method slice(Int $from, Int $count? --> DB::DuckDB::TextColumn)
+{
+    my Int $n = $count.defined ?? $count !! $!elems - $from;
+    die "slice start $from is out of range 0..{$!elems}"
+        if $from < 0 || $from > $!elems;
+    die "slice count $n is negative" if $n < 0;
+    die "slice $from..{$from + $n} runs past {$!elems} rows"
+        if $from + $n > $!elems;
+
+    self.bless(:elems($n), :tid($!tid), :type($!type), :result($!result),
+               :buf($!buf), :offs($!offs), :lens($!lens), :nulls($!nulls),
+               :has-nulls($!has-nulls), :row0($!row0 + $from));
+}
+
+#| True when this object is a view onto another column's payload rather
+#| than a column built from a result of its own.
+method is-slice(--> Bool) { $!row0 != 0 }
+
 method gist(--> Str)
 {
-    "DB::DuckDB::TextColumn({$!type}, {$!elems} rows, {$!buf.elems} bytes)";
+    my $what = $!row0 == 0 ?? "rows" !! "rows @ {$!row0}+";
+    "DB::DuckDB::TextColumn({$!type}, {$!elems} {$what}, {self.byte-size} bytes)";
 }

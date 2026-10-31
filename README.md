@@ -279,11 +279,20 @@ $t.bytes-at(7);       # Buf slice -- no decode, no Str
 $t.at(7);             # Str, one allocation, only when you ask for it
 $t.is-null(7);        # signals NULL; an empty string is length 0 but not NULL
 $t.to-list;           # List of Str/Any, for compatibility with column()
+$t.slice(100, 500);   # rows 100..599 as another TextColumn -- no copy
 ```
+
+`slice` is the cheap window: the new column borrows the same payload buffer and
+the same three tables and only remembers where it starts, so it costs one small
+object however big the parent is -- a thousand 100k-row slices of a million-row
+column take 23 ms in total. `.bytes` on the slice still reports the whole parent
+payload (trimming it would be the copy the view avoids); `.byte-size` reports
+the window's own extent. Slices of slices add their start rows, an out-of-range
+window raises, and a NULL inside the window still reads back as `Any`.
 
 Use it for anything that does not need a string object per row: grouping,
 hashing, length filters, writing the column back out, feeding a parser. On one
-million 40-byte strings the export costs 156 ms against 1.9 s for `to-list`
+million 40-byte strings the export costs 67 ms against 1.9 s for `to-list`
 (3.9 s before it learned to decode whole ASCII windows), and the rows read back
 byte for byte identical across chunk seams (`t/16-text-column.rakutest`).
 
@@ -302,15 +311,21 @@ silently falling back to the slow path -- check
 
 ## Parallel decoding
 
-`column-arrays` can decode the columns of a materialised result on several
-threads:
+`column-arrays` decodes the columns of a materialised result on several threads
+by default, once the result is big enough to pay for them:
 
 ```raku
 my $r = $conn.query('SELECT * FROM wide_table');
 
-my @cols = $r.column-arrays(:parallel);             # all cores
-my @four = $r.column-arrays(:parallel, :degree(4)); # capped at 4 workers
+my @cols = $r.column-arrays;                        # parallel when it pays
+my @four = $r.column-arrays(:degree(4));            # capped at 4 workers
+my @one  = $r.column-arrays(:!parallel);            # force the serial path
 ```
+
+A worker is only used if it gets at least 20k rows, so a 25k-row result stays on
+one thread and a million-row one spreads over the pool; `:degree` caps the count
+on top of that. `DB_DUCKDB_NO_COLUMN_PARALLEL=1` switches the default off for a
+whole process.
 
 The work is cut into `(column, chunk-span)` tasks and each worker writes into
 that column's preallocated array, so no memory is shared between workers and no

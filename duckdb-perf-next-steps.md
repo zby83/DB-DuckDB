@@ -621,4 +621,51 @@ raku -Ilib tools/perf/probe-dec-enum.raku 1000000
 ```
 
 > 早期一次性探针（`probe3/6/7` 等）已随调试残留清理，基线数据见上文表格。
+
+## 九、0.9.2 四项优化的实测结论（2026-11-01）
+
+按 ROI 顺序做了四件事，两件落地、一件改判、一件半落地，逐条记录：
+
+| 项 | 结论 | 数据 |
+|---|---|---|
+| 1. `TextColumn` 并行构建 | **否决，代码回退为单线程** | 2M×200B：1 线程 355 ms，8 线程 320 ms（1.1×，唯一正收益）；1M×200B 196 → 199 ms 持平；1M×40B 上 4 线程 94 ms 慢于单线程 67 ms |
+| 2. `TextColumn.slice` 零拷贝子视图 | **落地** | 1M 行父列上取 1000 次 10 万行切片共 23 ms（≈23 µs/次） |
+| 3. staging 覆盖批内重复键 | **落地**（`ON CONSTRAINT` 不可做） | 去重后 200k 唯一键 upsert 1.2 s 正确入库；批内重复键逐值等价于逐行末值胜 |
+| 4. `column-arrays(:parallel)` 默认开启 | **落地 + 自适应线程数** | 1M×7 列 8.0 s → 4.6 s（1.8×）；25k 行仍走串行 |
+
+### 9.1 为什么并行构建没有收益（重要，别再试第二次）
+
+`build` 的两个 pass 几乎全部时间在 shim 里，而 MoarVM 在每进程里同时只跑一个 NativeCall。
+把 chunk 切成 span 丢给 `start` 之后，worker 们排队等那一把锁，实际只是把「一次顺序调用」
+换成「一次顺序调用 + 线程调度开销」。能测到的最大收益 1.1×，出现在 200B 宽载荷、数据本身
+吃满内存带宽的场景；窄载荷上线程化直接变慢。所以并行版本（`!worker-cap` / `!sizing-spans`
+/ `!spans` 三个辅助方法 + 两处 promise 扇出）已整体删除。
+
+> 判据：文本列构建的真实成本是「一次 `Buf.allocate` + 每 chunk 一次 memcpy」，1M×40B 全
+> 列为 67 ms。要再快只能减少拷贝次数（比如让 DuckDB 直接给出 string 列的 `string_t` 布局），
+> 而不是加线程。
+
+### 9.2 slice 的边界语义
+
+- 越界抛异常（`slice start 20000 is out of range 0..10000`），不静默裁剪；
+- `$count` 省略表示到末尾；`$count = 0` 给出空列；
+- 子切片再切片时起始行相加，`is-slice` 恒为 True；
+- `.bytes` 仍返回整个父载荷（裁剪就是视图要避免的那次拷贝），`.byte-size` 返回窗口自身跨度；
+- 窗口内 NULL 在 `at` / `to-list` 仍读作 `Any`。
+
+### 9.3 staging 的批内去重做法
+
+回放前先 probe 是否真有重复键（`group by keys having count(*)>1`），只有真重复时才套
+`row_number() over (partition by keys order by rowid desc) = 1` —— 窗口本身约占回放时间的三分之一，
+不值得常态付。键列含 NULL 的行整组豁免（UNIQUE 允许 NULL 重复，SQL 会全部插入）。
+`ON CONFLICT ON CONSTRAINT <name>` 依然是逐行路径：DuckDB 自己就不支持这个子句，在计划阶段
+直接报错，没有可暂存的东西。
+
+### 9.4 默认并行的阈值
+
+`PARALLEL-MIN-ROWS = 20_000`，worker 数取 `min(配置上限, 核心数, $total div 20000)`，
+因此 25k 行的小结果不会被线程开销吃掉，百万行才铺开。`DB_DUCKDB_NO_COLUMN_PARALLEL=1`
+整进程关闭默认，`:degree` 仍可单独收紧。`t/08-parallel.rakutest` 31 项覆盖默认开、
+显式关、环境变量关、行数阈值四条路径。
+
 *（内容由AI生成，仅供参考）*
