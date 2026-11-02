@@ -752,6 +752,25 @@ pwsh -File tools/release-check.ps1          # all 16, per-file ok / not ok, PASS
 pwsh -File tools/release-check.ps1 -Filter 16-text   # one file
 ```
 
+### The `libunwind: pc not in table` line on Windows
+
+If the `libduckdb` you load was built with llvm-mingw, an error raised inside the library can
+leave one or two lines of unwinder chatter on stderr:
+
+```
+libunwind: pc not in table, pc=0x7ffc...1d0e
+```
+
+Those lines come from `libunwind.dll`, not from this driver: C++ exception handling inside the
+library walks the stack on its way out, runs into the MoarVM frame the call came through, and
+that frame carries no unwind table. Nothing about the result changes - the call still fails with
+`DB::DuckDB::Error`, the exit code stays 0 and every assertion still passes. The trace strings
+are compiled into llvm-mingw's libunwind (its static `libunwind.a` carries them too), and no
+environment variable turns them off. A libduckdb built with MSVC - the official Windows binaries,
+for example - links neither libc++ nor libunwind and stays silent, so point `DB_DUCKDB_LIB` at
+such a `duckdb.dll` if the chatter gets in the way. `tools/release-check.ps1` strips the lines
+before counting assertions and says how many it removed.
+
 A runnable five-line tour lives in `examples/quickstart.raku`:
 
 ```sh

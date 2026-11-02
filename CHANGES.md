@@ -6,6 +6,24 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.0.1 - 2026-11-02
+
+Documentation and tooling only: no behaviour change, `api` stays `"1"`.
+
+### Added
+
+* README *The `libunwind: pc not in table` line on Windows*: what prints that line when
+  libduckdb is an llvm-mingw build, why it leaves results untouched, why no environment switch
+  reaches it, and that an MSVC-built libduckdb (selected with `DB_DUCKDB_LIB`) never prints it.
+
+### Changed
+
+* `tools/release-check.ps1` strips the known `libunwind:` lines from each per-file log before
+  counting assertions, and reports how many it suppressed, so a benign line can no longer be
+  mistaken for a failure.
+* Repository hygiene: the UTF-8 BOM at the head of one 1.0.0 commit message is gone. The tree
+  content of 1.0.0 is byte for byte the same, only the history was rewritten.
+
 ## 1.0.0 - 2026-11-01
 
 First stable release. Nothing about query behaviour changed from 0.9.2 - what changes is

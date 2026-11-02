@@ -1,4 +1,4 @@
-# HANDOFF — DB::DuckDB 1.0.0
+# HANDOFF — DB::DuckDB 1.0.1
 
 > 交接对象：接手维护者。本文所有数字为本机实测，出处见 `duckdb-perf-next-steps.md` 与 `CHANGES.md`。
 > 交接时点：2026-10-29，提交 `f66db4e`，工作区干净。
@@ -27,6 +27,11 @@
 > **1.0.0 补记**：行为零变更，只补"稳定版该有的东西"——`LICENSE`（Artistic-2.0）落地、
 > `META6.json` 补 `raku` / `source-url` / `support` / `tags` 并把版本抬到 `1.0.0`（`api` 仍为 `1`）、
 > README 增 *Stability* 段说明公开面与内部面、清掉文档里的 AIGC 前后缀。发布门槛见 §10，复核命令见 §9。
+
+> **1.0.1 补记**：纯文档 / 工具补丁，代码与行为零变更。Windows 上那条 `libunwind: pc not in table`
+> 查清了来源并写进 README（原因见 §7.14）：它由 llvm-mingw 构建的 `libunwind.dll` 在 C++ 异常展开
+> 撞到 MoarVM 帧时打印，`exit` 仍为 0、断言全过；`tools/release-check.ps1` 现在先剥掉这类行再统计。
+> 1.0.0 里带 BOM 的那条提交信息也已改写（`b7d9855` → `444c0eb`），树内容一字未改，历史干净了。
 
 ---
 
@@ -233,6 +238,13 @@ t/01..16-*.rakutest                测试，16 个，可单独 raku 运行
     缓存过期判断改用文件名里编码的 epoch 秒（`lib-epoch`）。
 13. **共享 shim 库被进程映射时 `unlink` / `rename` 会失败**（Windows 更明显）。这不是 bug，
    驱动器会自动落到私有名继续工作；缓存复用实测 306 ms 命中、13 次测试只留一份库。
+
+14. **Windows 上 `libunwind: pc not in table` 是第三方噪声，不是测试失败**：libduckdb 若由 llvm-mingw 构建，
+    其 libc++ / libunwind 在 C++ 异常展开时会一路往栈顶走，撞上 MoarVM 给出的 NativeCall 帧（没有 `.pdata`、
+    不在 unwind table 里）就吐一行 `pc not in table`。`exit` 仍是 0、断言全过；trace 字符串编译进了
+    `libunwind.dll`（静态 `libunwind.a` 里也有），`LIBUNWIND_*` 一类环境变量都关不掉。同一份 2.0.0 的
+    **MSVC 构建没有 libc++ / libunwind，一行都不打**（实测 Python wheel 里的 `_duckdb.pyd` 同样安静），
+    所以要么容忍（`release-check.ps1` 已过滤），要么把 `DB_DUCKDB_LIB` 指向 MSVC 构建的 `duckdb.dll`。
 
 ---
 
