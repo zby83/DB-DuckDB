@@ -6,6 +6,44 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.2.0 - 2026-11-20
+
+SQL is now classified by DuckDB's own parser instead of by whoever is calling
+it. Callers that used to guess from the text -- "does it start with SELECT?",
+"does the word `delete` appear?" -- can ask the engine.
+
+### Added
+
+* **`DB::DuckDB::Parser`** with `parse-sql($conn, $sql)` — splits a query into
+  statements with `duckdb_extract_statements`, then compiles each one with
+  `duckdb_prepare_extracted_statement` to learn what it is
+  (`duckdb_prepared_statement_type`) and how many parameters it wants
+  (`duckdb_nparams`). Returns a `List of ParsedStatement`, each with `.type`,
+  `.type-id`, `.params`, `.prepared`, `.error` and `.read-only`.
+* **`statement-types($conn, $sql)`** — just the names, `('SELECT', 'INSERT')`.
+* **`$conn.classify-sql($sql)` / `$conn.statement-types($sql)`**, also
+  reachable straight from `DB::DuckDB`.
+* New native bindings: `duckdb-extract-statements`,
+  `duckdb-prepare-extracted-statement`,
+  `duckdb-extract-statements-error`, `duckdb-destroy-extracted`,
+  `duckdb-prepared-statement-type`, plus the `DuckDB-Extracted` handle type.
+
+### Notes
+
+* Compiling a statement does not run it, so this is safe as a classifier. It
+  does perform bind-time checking, though: `INSERT INTO nope ...` comes back
+  with `prepared => False` and DuckDB's message, because the type cannot be
+  determined without the table. A statement that will not parse throws
+  `DB::DuckDB::Error` instead -- "not SQL" and "SQL that cannot run right now"
+  are different answers.
+* Statement type alone is not a safety verdict. `WITH d AS (DELETE FROM t
+  RETURNING *) SELECT * FROM d` is typed **SELECT**, and `EXPLAIN ANALYZE
+  DELETE FROM t` is typed **EXPLAIN** -- both write. `ParsedStatement.read-only`
+  answers "what did the engine classify this as", not "is it safe".
+* Out-parameter handles (`DuckDB-Extracted`, `DuckDB-Prepared`) must be
+  initialised with `.= new` before being passed `is rw`; handing in an
+  uninitialised one crashes inside NativeCall.
+
 ## 1.1.1 - 2026-11-20
 
 Fixes a segfault that only reproduced on Linux: reading a schema after

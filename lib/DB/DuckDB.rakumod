@@ -176,6 +176,19 @@ class DB::DuckDB does DB
         };
     }
 
+    #| Ask DuckDB's parser what a piece of SQL is -- see
+    #| `DB::DuckDB::Connection.classify-sql`.  Forwarded here so callers that
+    #| hold a `DB::DuckDB` handle (rather than a connection) can use it too.
+    method classify-sql(Str:D $sql --> List)
+    {
+        self.session.classify-sql($sql);
+    }
+
+    method statement-types(Str:D $sql --> List)
+    {
+        self.session.statement-types($sql);
+    }
+
     #| Statements are drained by the caller, so the result must not carry a
     #| connection away: the session connection outlives every result.
     method query(Str:D $query, *@args, *%args --> DB::Result)

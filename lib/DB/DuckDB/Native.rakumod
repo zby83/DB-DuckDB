@@ -229,6 +229,7 @@ class DuckDB-Data-Chunk  is repr('CPointer') is export { }
 class DuckDB-Vector      is repr('CPointer') is export { }
 class DuckDB-Logical-Type is repr('CPointer') is export { }
 class DuckDB-Appender    is repr('CPointer') is export { }
+class DuckDB-Extracted   is repr('CPointer') is export { }
 
 #========================================================================
 # duckdb_result (POD, out-parameter)
@@ -496,6 +497,38 @@ sub duckdb-execute-prepared-streaming(DuckDB-Prepared $prepared, DuckDB-Raw-Resu
 
 sub duckdb-prepared-statement-column-count(DuckDB-Prepared $prepared --> uint64)
     is native(&duckdb-lib) is symbol('duckdb_prepared_statement_column_count') is export { }
+
+#========================================================================
+# Statement extraction (parse without executing)
+#========================================================================
+
+#| Split a query into statements and hand back an opaque list.  Returns the
+#| number of statements, or 0 on failure -- check
+#| `duckdb-extract-statements-error` for the reason.  The out handle must be
+#| destroyed with `duckdb-destroy-extracted` even when 0 was returned.
+sub duckdb-extract-statements(DuckDB-Connection $connection, Str $query,
+                              DuckDB-Extracted $out is rw --> uint64)
+    is native(&duckdb-lib) is symbol('duckdb_extract_statements') is export { }
+
+#| Prepare one statement out of an extracted list.  Preparing compiles a plan;
+#| it does not run anything, so this is safe to use as a classifier.
+sub duckdb-prepare-extracted-statement(DuckDB-Connection $connection,
+                                       DuckDB-Extracted $extracted,
+                                       uint64 $index,
+                                       DuckDB-Prepared $out is rw --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_prepare_extracted_statement') is export { }
+
+sub duckdb-extract-statements-error(DuckDB-Extracted $extracted --> Pointer)
+    is native(&duckdb-lib) is symbol('duckdb_extract_statements_error') is export { }
+
+sub duckdb-destroy-extracted(DuckDB-Extracted $extracted is rw)
+    is native(&duckdb-lib) is symbol('duckdb_destroy_extracted') is export { }
+
+#| The `duckdb_statement_type` enum of a prepared statement -- 1 is SELECT,
+#| 7 CREATE, 11 COPY, 25 ATTACH, and so on.  See `DB::DuckDB::Statement`.
+sub duckdb-prepared-statement-type(DuckDB-Prepared $prepared --> int32)
+    is native(&duckdb-lib) is symbol('duckdb_prepared_statement_type') is export { }
+
 
 #========================================================================
 # Misc

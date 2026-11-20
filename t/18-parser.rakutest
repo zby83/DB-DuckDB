@@ -1,0 +1,123 @@
+use v6.d;
+use Test;
+use DB::DuckDB;
+use DB::DuckDB::Parser;
+
+# 用 DuckDB 自己的解析器给 SQL 分类。
+#
+# 三件事必须分开验证：
+#   1. 拆分（extract）—— 语句条数，注释与字符串里的分号不算；
+#   2. 分类（prepare + statement_type）—— 每条是什么；
+#   3. 参数数（nparams）—— 比数问号准，`$1` 这种也认得。
+#
+# 另外一条容易忽略的：prepare 会做绑定期检查。表不存在时拿不到类型，
+# 所以 `parse-sql` 对这种情况返回 prepared => False，而不是抛异常——
+# 「这是 SQL，但现在跑不了」和「这不是 SQL」是两件事。
+
+my $db = DB::DuckDB.new;
+my $conn = $db.connect;
+
+# ---------------------------------------------------------------- 拆分
+is parse-sql($conn, 'SELECT 1').elems, 1, 'one statement stays one';
+is parse-sql($conn, 'SELECT 1; SELECT 2').elems, 2, 'a semicolon splits two';
+is parse-sql($conn, 'SELECT 1;').elems, 1, 'a trailing semicolon adds nothing';
+is parse-sql($conn, 'SELECT 1;;;SELECT 2').elems, 2, 'empty statements are dropped';
+is parse-sql($conn, "SELECT 1 /* ; */ ; SELECT 2").elems, 2,
+    'a semicolon inside a block comment does not split';
+is parse-sql($conn, "SELECT ';' AS c").elems, 1,
+    'a semicolon inside a string does not split';
+is parse-sql($conn, "SELECT 1; -- tail\n").elems, 1,
+    'a trailing line comment adds no statement';
+
+# ---------------------------------------------------------------- 分类
+my %expected =
+    'SELECT 1'                                  => 'SELECT',
+    'WITH x AS (SELECT 1 AS a) SELECT * FROM x' => 'SELECT',
+    'VALUES (1),(2)'                            => 'SELECT',
+    'FROM range(3)'                             => 'SELECT',
+    'DESCRIBE SELECT 1'                         => 'SELECT',
+    'SUMMARIZE SELECT 1'                        => 'SELECT',
+    'EXPLAIN SELECT 1'                          => 'EXPLAIN',
+    'PRAGMA database_list'                      => 'SELECT',
+    'PRAGMA enable_profiling'                   => 'SET',
+    'SET threads=1'                             => 'SET',
+    'INSTALL arrow'                             => 'LOAD',
+    'CREATE TABLE p (a INT)'                    => 'CREATE',
+    'BEGIN'                                     => 'TRANSACTION',
+    'VACUUM'                                    => 'VACUUM';
+
+for %expected.kv -> $sql, $type {
+    is-deeply statement-types($conn, $sql), ($type,), "$sql -> $type";
+}
+
+# 光看类型会漏掉写操作：顶层是 SELECT，写藏在 CTE 里。
+# （表要真的存在，否则 prepare 阶段就报了 Catalog Error，拿不到类型。）
+$conn.execute('CREATE TABLE p (a INT)');
+is-deeply statement-types($conn, 'WITH d AS (DELETE FROM p RETURNING *) SELECT * FROM d'),
+    ('SELECT',), 'a CTE wrapping DELETE still reports SELECT -- callers must not trust type alone';
+
+# ---------------------------------------------------------------- 参数
+is parse-sql($conn, 'SELECT ?').head.params, 1, 'one placeholder, one parameter';
+is parse-sql($conn, 'SELECT ?, ?, ?').head.params, 3, 'three placeholders';
+is parse-sql($conn, 'SELECT $1').head.params, 1, '$1 counts as a parameter';
+is parse-sql($conn, "SELECT '?' AS m").head.params, 0,
+    'a question mark inside a string is not a placeholder';
+is parse-sql($conn, 'SELECT 1 /* ? */').head.params, 0,
+    'a question mark inside a comment is not a placeholder';
+is-deeply parse-sql($conn, 'SELECT ?; SELECT ?, ?').map(*.params).List, (1, 2),
+    'each statement reports its own placeholder count';
+
+# ---------------------------------------------------------------- 只读判定
+ok parse-sql($conn, 'SELECT 1').head.read-only, 'SELECT is read-only';
+ok parse-sql($conn, 'EXPLAIN SELECT 1').head.read-only, 'EXPLAIN is read-only';
+nok parse-sql($conn, 'CREATE TABLE p2 (a INT)').head.read-only, 'CREATE is not';
+nok parse-sql($conn, 'COPY (SELECT 1) TO \'x.csv\'').head.read-only, 'COPY is not';
+nok parse-sql($conn, 'SET threads=1').head.read-only, 'SET is not';
+nok parse-sql($conn, 'INSTALL arrow').head.read-only, 'LOAD (INSTALL) is not';
+
+# ---------------------------------------------------------------- 两种失败
+throws-like { parse-sql($conn, 'SELEC 1') }, DB::DuckDB::Error,
+    'a syntax error throws -- the text is not SQL';
+
+my $parse-error = sub {
+    parse-sql($conn, 'SELEC 1');
+    return '';
+    CATCH { default { return .message } }
+}();
+like $parse-error, /'Parser Error'/, 'the parser message survives';
+
+throws-like { parse-sql($conn, '   ;;   ') }, DB::DuckDB::Error,
+    'an empty input throws instead of returning an empty list';
+
+# 表不存在的写语句：parsed, but not preparable. 类型拿不到，条目要说明原因。
+my $ghost = parse-sql($conn, 'INSERT INTO not_a_table VALUES (1)').head;
+nok $ghost.prepared, 'a statement against a missing table is not preparable';
+nok $ghost.read-only, 'and it is not read-only either -- unknown must not pass';
+like $ghost.error, /'not_a_table'/, 'the error names the missing table';
+like $ghost.gist, /'unpreparable'/, 'gist says why';
+
+# ---------------------------------------------------------------- 连接状态
+$conn.execute('CREATE TABLE p3 (a INT)');
+is parse-sql($conn, 'INSERT INTO p3 VALUES (1)').head.type, 'INSERT',
+    'a write against a real table is classified';
+
+my $closed = $db.connect;
+$closed.execute('SELECT 1');
+$closed.free;
+throws-like { $closed.classify-sql('SELECT 1') }, DB::DuckDB::Error,
+    'classifying on a closed connection fails loudly';
+
+# ---------------------------------------------------------------- 反复解析不泄漏
+# 每条语句都会 extract + prepare + destroy 两次。跑多了若漏释放，内存会涨。
+my sub pooled-memory(--> Int) {
+    $conn.query('SELECT sum(memory_usage_bytes) AS m FROM duckdb_memory()').value.Int;
+}
+my Int $before = pooled-memory();
+for ^500 {
+    parse-sql($conn, 'SELECT a FROM p3 WHERE a > ? AND a < ?');
+}
+my Int $after = pooled-memory();
+ok $after - $before < 8 * 1024 * 1024,
+    '500 classifications do not leak memory (grew ' ~ (($after - $before) / 1024).Int ~ ' KiB)';
+
+done-testing;

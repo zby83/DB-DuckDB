@@ -614,6 +614,42 @@ Measured on 1M rows x 4 columns (best of 3, single process, zstd):
 The reader is not a separate decode path, and does not need to be: reading a
 Parquet file costs what reading the equivalent table costs, within noise.
 
+## SQL classification
+
+Ask DuckDB what a piece of SQL is, instead of guessing from the text.
+
+```raku
+$conn.statement-types('SELECT 1');                    # (SELECT)
+$conn.statement-types('SELECT 1; CREATE TABLE t(a INT)');   # (SELECT CREATE)
+
+for $conn.classify-sql('SELECT a FROM t WHERE a > ?') -> $s {
+    say $s.type;       # SELECT
+    say $s.params;     # 1
+    say $s.read-only;  # True
+}
+```
+
+`parse-sql` splits the query with `duckdb_extract_statements`, compiles each
+statement with `duckdb_prepare_extracted_statement` (compiling does not run
+it), then reads `duckdb_prepared_statement_type` and `duckdb_nparams` off it.
+
+Two answers are deliberately different:
+
+* **It does not parse** — `SELEC 1` throws `DB::DuckDB::Error`. The text is not
+  SQL.
+* **It parses but will not bind** — `INSERT INTO nope VALUES (1)` comes back
+  with `prepared => False` and DuckDB's own message. The type cannot be known
+  without the table, so guessing one would be worse than admitting it.
+
+`read-only` reports what the engine classified the statement as. It is not a
+safety verdict: `WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d` is
+typed **SELECT**, and `EXPLAIN ANALYZE DELETE FROM t` is typed **EXPLAIN** —
+both write. A caller that needs "is this safe to run untrusted" has to combine
+the type with its own policy.
+
+`nparams` reads better than counting question marks: `SELECT $1` is one
+parameter, `SELECT '?' AS m` is none.
+
 ## Environment switches
 
 Every switch is read once per process (or per call, where noted) and is a plain

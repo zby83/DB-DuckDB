@@ -5,6 +5,7 @@ use DB::DuckDB::Statement;
 use DB::DuckDB::Decoder;
 use DB::DuckDB::Appender;
 use DB::DuckDB::Parquet;
+use DB::DuckDB::Parser;
 
 class DB::DuckDB::Connection does DB::Connection
 {
@@ -168,6 +169,26 @@ class DB::DuckDB::Connection does DB::Connection
 
     #| True while an explicit transaction opened through `execute` is active.
     method in-transaction(--> Bool) { $!in-transaction }
+
+    #| Ask DuckDB's own parser what a piece of SQL is: how many statements it
+    #| holds, what kind each one is, and how many parameters each expects.
+    #|
+    #| Compiling a statement does not run it, so this is safe as a classifier.
+    #| Syntax that does not parse throws `DB::DuckDB::Error`; a statement that
+    #| parses but will not bind (missing table, wrong arity) comes back with
+    #| `prepared => False` and DuckDB's own message in `.error`.
+    method classify-sql(Str:D $sql --> List)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+        parse-sql(self, $sql);
+    }
+
+    #| Just the type names: `('SELECT',)`, `('SELECT', 'INSERT')`.
+    method statement-types(Str:D $sql --> List)
+    {
+        self.classify-sql($sql).map(*.type).List;
+    }
+
 
     #| Classify a statement as transaction control and keep `$!in-transaction`
     #| in sync.  Only the leading keyword matters; `END TRANSACTION` is the
