@@ -1,0 +1,167 @@
+use v6.d;
+use Test;
+use NativeCall;
+use DB::DuckDB;
+use DB::DuckDB::Native;
+use DB::DuckDB::Arrow;
+
+# The schema half of the Arrow C data interface.  Until 1.1.0 only ArrowArray
+# was bound, which left every exported chunk untyped: a RecordBatch importer
+# needs both halves, and an array with no schema is just buffers.
+
+my $db = DB::DuckDB.new;
+my $conn = $db.connect;
+
+plan 37;
+
+my $res = $conn.query(q{SELECT
+    1::BIGINT                      AS id,
+    2.5::DOUBLE                    AS v,
+    'x'::VARCHAR                   AS s,
+    TRUE                           AS flag,
+    DATE '2026-01-02'              AS d,
+    TIMESTAMP '2026-01-02 03:04:05' AS ts,
+    1.5::DECIMAL(10,2)             AS dec,
+    [1, 2]::BIGINT[]               AS lst,
+    {'a': 1::BIGINT}               AS st
+});
+
+my $schema = arrow-schema($res);
+
+is $schema.format, '+s', 'the root is a struct array';
+is $schema.n-children, 9, 'one child per column';
+is $schema.column(0).name, 'id', 'child carries the column name';
+is $schema.column(0).format, 'l', 'BIGINT is arrow `l`';
+is $schema.column(1).format, 'g', 'DOUBLE is arrow `g`';
+is $schema.column(2).format, 'u', 'VARCHAR is arrow `u`';
+is $schema.column(3).format, 'b', 'BOOLEAN is arrow `b`';
+is $schema.column(4).format, 'tdD', 'DATE is arrow `tdD`';
+like $schema.column(5).format, /^'ts'/,
+    'TIMESTAMP is an arrow timestamp format';
+like $schema.column(6).format, /^'d:'/,
+    'DECIMAL is an arrow decimal format';
+is $schema.column(7).format, '+l', 'LIST is arrow `+l`';
+is $schema.column(7).n-children, 1, 'LIST has one child';
+is $schema.column(7).column(0).format, 'l', 'LIST child keeps its own type';
+is $schema.column(8).format, '+s', 'STRUCT is arrow `+s`';
+is $schema.column(8).column(0).name, 'a', 'STRUCT child keeps its field name';
+
+is-deeply $schema.fields.map(*<name>).List,
+    ('id', 'v', 's', 'flag', 'd', 'ts', 'dec', 'lst', 'st'),
+    'fields() lists every column in order';
+
+is-deeply $schema.fields[7]<children>.map(*<format>).List, ('l',),
+    'fields() descends into nested types';
+
+like $schema.gist, /'id: l'/, 'gist names the format of each column';
+
+sub dies(&code --> Bool) {
+    code();
+    return False;
+    CATCH { default { return True } }
+}
+
+ok dies({ $schema.column(99) }), 'column() rejects an index past the last child';
+
+$schema.free;
+$schema.free;
+pass 'free is idempotent';
+
+# Freeing the schema must not poison the connection.  This is the regression
+# that mattered: the first implementation reused the ArrowArray release path,
+# which reads offset 64 -- on a schema that is `dictionary`, not `release`, so
+# the process died the moment a schema was freed.
+is $conn.query('SELECT 7 AS x').arrays.List[0][0], 7,
+    'a plain query still works after a schema is freed';
+{
+    my $again = arrow-schema($conn.query('SELECT 1::BIGINT AS a'));
+    is $again.column(0).format, 'l', 'and a second schema can still be built';
+    $again.free;
+}
+
+# A result with no chunks still has a schema: a chunk-derived schema cannot
+# answer this, which is why the logical types come from the result itself.
+{
+    my $empty = $conn.query('SELECT 1::BIGINT AS a, 2::DOUBLE AS b WHERE false');
+    my $es = arrow-schema($empty);
+    is $es.n-children, 2, 'an empty result still describes its columns';
+    is-deeply $es.fields.map(*<format>).List, ('l', 'g'),
+        'and their types';
+    $es.free;
+}
+
+# `with-arrow-table` pairs one schema with every chunk.
+{
+    my $q = $conn.query('SELECT i::BIGINT AS i, i * 2 AS j FROM range(5000) t(i)');
+    my $chunks = 0;
+    my $rows = 0;
+    my $seen-schema;
+    with-arrow-table($q, -> $sch, $ch, $idx {
+        $chunks++;
+        $rows += $ch.length;
+        $seen-schema = $sch;
+        is $ch.columns, $sch.n-children,
+            "chunk $idx carries one array per schema field";
+    });
+    is $chunks, 3, 'three 2048-row chunks';
+    is $rows, 5000, 'every row accounted for';
+    is $seen-schema.fields.map(*<name>).join(','), 'i,j',
+        'the schema names the columns in order';
+}
+
+# Round trip: DuckDB's own schema and array go back in through the import
+# bindings.  Nothing else in Raku produces an Arrow struct today, so the pair
+# has to be self-made to prove the import path works at all.
+{
+    my $r = $conn.query(q{SELECT 42::BIGINT AS a, 'hi'::VARCHAR AS c});
+    my $sch = arrow-schema($r);
+    my $chunk = arrow-chunk($r, 0);
+
+    my $converted = arrow-import-schema($conn.handle, $sch.addr);
+    ok ($converted.defined && $converted.Int) != 0,
+        'duckdb_schema_from_arrow returned a type map';
+
+    my $imported = arrow-import-chunk($conn.handle, $chunk.addr, $converted);
+    ok ($imported.defined && $imported.Int) != 0,
+        'duckdb_data_chunk_from_arrow returned a chunk';
+
+    is duckdb-data-chunk-get-size(
+           nativecast(DuckDB-Data-Chunk, $imported)), 1,
+        'the imported chunk has the original row count';
+
+    arrow-destroy-converted($converted);
+    # The array's ownership moved into the chunk, so `$chunk.free` is skipped
+    # on purpose here; the schema still owns its own allocation.
+    $sch.free;
+}
+
+# Exports must be reachable by full name too: a lexical `sub` is visible
+# through `use` but not through `::`, which is how the 0.6.6 shim entry points
+# got silently bypassed.
+{
+    my $by-name = DB::DuckDB::Arrow::arrow-schema(
+        $conn.query('SELECT 1::BIGINT AS a'));
+    is $by-name.column(0).format, 'l', 'arrow-schema callable by full name';
+    $by-name.free;
+
+    my $t = $conn.query('SELECT i FROM range(3) t(i)');
+    my $n = 0;
+    DB::DuckDB::Arrow::with-arrow-table($t, -> $s, $c, $i { $n++ });
+    is $n, 1, 'with-arrow-table callable by full name';
+}
+
+# Same round trip with the in-Raku release path, which reads the release
+# callback through the ArrowSchema layout instead of the shim.
+{
+    %*ENV<DB_DUCKDB_NO_ARROW_SHIM> = '1';
+    LEAVE %*ENV<DB_DUCKDB_NO_ARROW_SHIM>:delete;
+
+    my $s = arrow-schema($conn.query('SELECT 1::BIGINT AS a, 2.5::DOUBLE AS b'));
+    is $s.fields.map(*<format>).join(','), 'l,g',
+        'the no-shim path still reads every child';
+    $s.free;
+    is $conn.query('SELECT 9 AS x').arrays.List[0][0], 9,
+        'and releasing through it leaves the connection usable';
+}
+
+done-testing;

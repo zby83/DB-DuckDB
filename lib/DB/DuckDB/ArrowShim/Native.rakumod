@@ -29,6 +29,9 @@ sub shim-library(--> Str)
 our sub dkd-arrow-release(Pointer $array --> int32)
     is native(&shim-library) is symbol('dkd_arrow_release') { * }
 
+our sub dkd-arrow-schema-release(Pointer $schema --> int32)
+    is native(&shim-library) is symbol('dkd_arrow_schema_release') { * }
+
 our sub dkd-arrow-probe(Pointer $array --> int64)
     is native(&shim-library) is symbol('dkd_arrow_probe') { * }
 

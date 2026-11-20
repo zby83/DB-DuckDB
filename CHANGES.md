@@ -6,6 +6,63 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.1.0 - 2026-11-20
+
+Arrow gains its missing half: `DB::DuckDB::Arrow` could export buffers but not
+say what was in them, so nothing could import a chunk as a typed batch.
+
+### Added
+
+* **`DB::DuckDB::Arrow::Schema` plus `arrow-schema($result)`** — the Arrow
+  schema for a whole result, built with `duckdb_to_arrow_schema` from the
+  result's own logical types. Children carry the Arrow format string (`l`
+  int64, `g` double, `u` utf8, `b` boolean, `tdD` date32, `tsu:` timestamp,
+  `d:10,2,128` decimal, `+l` list, `+s` struct, `+m` map), nested types
+  recurse through `.children`, and `.fields` gives name + format per column.
+  Because the types come from the result rather than from a data chunk, a
+  `WHERE false` query still describes its columns.
+* **`with-arrow-table($result, &code)`** — builds the schema once and hands it
+  to the block alongside every chunk, which is the shape a `RecordBatch`
+  importer wants.
+* **`arrow-import-schema` / `arrow-import-chunk` / `arrow-destroy-converted`** —
+  the inbound direction, via `duckdb_schema_from_arrow` and
+  `duckdb_data_chunk_from_arrow`. Array ownership moves into the chunk.
+* `DB::DuckDB::Native::duckdb-column-logical-type` — the logical type of a
+  result column, which unlike the vector accessor still answers when the result
+  has no chunks at all.
+* `resources/duckdb-arrow-shim.c` exports `dkd_arrow_schema_release`;
+  `DKD_ARROW_SHIM_ABI` and `DB::DuckDB::ArrowShim::SHIM-ABI` are both 2, so a
+  cached 1-ABI library is rebuilt rather than reused.
+
+### Fixed
+
+* **`ArrowSchema` and `ArrowArray` do not share a layout.** `ArrowArray` opens
+  with five `int64` fields and puts its release callback at offset 64;
+  `ArrowSchema` opens with three pointers and puts it at 56. The first version
+  of the schema code reused the array release path, which read the schema's
+  `dictionary` pointer and jumped through it: the process died the moment a
+  schema was freed, and every later `arrow-schema` call crashed with it. Each
+  struct now has its own release entry point.
+* **`arrow-chunk` leaked the arrow options on every call.**
+  `duckdb_result_get_arrow_options` allocates a struct that nothing freed, so a
+  long arrow loop grew for a reason unrelated to the data. It is destroyed on
+  the way out now.
+* **A schema's cleanup cannot live in a `LEAVE` phaser.** The schema's format
+  strings and child array point into the arrow options and the logical types it
+  was built from, so those are owned by the `Schema` and released in `.free`
+  (options first, then the types, both after the schema itself). A `LEAVE` ran
+  on the normal return path and left a live schema pointing at freed memory;
+  failure cleanup is a `CATCH` now.
+
+### Notes
+
+* `t/17-arrow-schema.rakutest` adds 37 assertions; the suite is 563.
+* The out-parameters of `duckdb_schema_from_arrow` and
+  `duckdb_data_chunk_from_arrow` must be passed as `CArray[Pointer]`.
+  `nativecast(Pointer, $carray)` instead gets a successful NULL return with the
+  out slot still empty, and the failure only shows up later inside a different
+  call as `Invalid argument(s) to duckdb_data_chunk_to_arrow`.
+
 ## 1.0.1 - 2026-11-02
 
 Documentation and tooling only: no behaviour change, `api` stays `"1"`.

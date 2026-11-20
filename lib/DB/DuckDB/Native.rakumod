@@ -357,6 +357,15 @@ sub duckdb-column-name(DuckDB-Raw-Result $result, uint64 $col --> Pointer)
 sub duckdb-column-type(DuckDB-Raw-Result $result, uint64 $col --> int32)
     is native(&duckdb-lib) is symbol('duckdb_column_type') is export { }
 
+#| Logical type of a result column, straight from the result.
+#|
+#| Unlike `duckdb-vector-get-column-type` this does not need a data chunk, so
+#| it still answers for a result that has no chunks at all (an empty table, a
+#| `LIMIT 0` schema probe).  The returned type is owned by the caller: destroy
+#| it with `duckdb-destroy-logical-type`.
+sub duckdb-column-logical-type(DuckDB-Raw-Result $result, uint64 $col --> DuckDB-Logical-Type)
+    is native(&duckdb-lib) is symbol('duckdb_column_logical_type') is export { }
+
 sub duckdb-result-error(DuckDB-Raw-Result $result --> Pointer)
     is native(&duckdb-lib) is symbol('duckdb_result_error') is export { }
 

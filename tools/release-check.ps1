@@ -3,7 +3,7 @@
     Run the full test suite and report a release verdict.
 
 .DESCRIPTION
-    The 16 test files are run one by one so that a crash in one of them cannot
+    The 17 test files are run one by one so that a crash in one of them cannot
     swallow the output of the rest, and so that the assertion count printed at
     the end is the sum of what actually executed.  Exit code is 0 only when
     every file exits 0 and reports no `not ok`.

@@ -79,8 +79,10 @@ sub cached-libs(IO::Path $dir --> List)
 }
 
 #| ABI of the entry points this driver expects; bumped together with
-#| DKD_ARROW_SHIM_ABI in the C file.
-our constant SHIM-ABI = 1;
+#| DKD_ARROW_SHIM_ABI in the C file.  Bumped to 2 when the schema release
+#| entry point was added: a 1-ABI library has no `dkd_arrow_schema_release`
+#| and would have to fall back, so it must not be reused.
+our constant SHIM-ABI = 2;
 
 sub compiler-candidates(--> List)
 {

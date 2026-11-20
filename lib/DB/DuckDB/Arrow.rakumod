@@ -35,10 +35,95 @@ class ArrowArray is repr('CStruct') is export {
     has Pointer $.private-data;
 }
 
+#| The schema half of the Arrow C data interface.
+#|
+#| Its layout is *not* the same as `ArrowArray`: three pointers come first
+#| (format, name, metadata), so the release callback lands at offset 56 rather
+#| than 64.  Anything that treats the two structs interchangeably works right
+#| up until the moment something is released.
+class ArrowSchema is repr('CStruct') is export {
+    has Pointer $.format;
+    has Pointer $.name;
+    has Pointer $.metadata;
+    has int64 $.flags;
+    has int64 $.n-children;
+    has Pointer $.children;
+    has Pointer $.dictionary;
+    has Pointer $.release-fn;
+    has Pointer $.private-data;
+}
+
 sub result-arrow-options(DuckDB-Raw-Result $result --> Pointer)
     is native(&duckdb-lib) is symbol('duckdb_result_get_arrow_options') { }
 sub chunk-to-arrow(Pointer $options, DuckDB-Data-Chunk $chunk, Pointer $out --> Pointer)
     is native(&duckdb-lib) is symbol('duckdb_data_chunk_to_arrow') { }
+sub to-arrow-schema(Pointer $options, Pointer $types, Pointer $names, uint64 $n, Pointer $out --> Pointer)
+    is native(&duckdb-lib) is symbol('duckdb_to_arrow_schema') { }
+sub destroy-arrow-options(Pointer $options is rw)
+    is native(&duckdb-lib) is symbol('duckdb_destroy_arrow_options') { }
+
+sub schema-from-arrow(DuckDB-Connection $conn, Pointer $schema, CArray[Pointer] $out --> Pointer)
+    is native(&duckdb-lib) is symbol('duckdb_schema_from_arrow') { }
+sub chunk-from-arrow(DuckDB-Connection $conn, Pointer $array, Pointer $converted, CArray[Pointer] $out --> Pointer)
+    is native(&duckdb-lib) is symbol('duckdb_data_chunk_from_arrow') { }
+sub destroy-arrow-converted-schema(Pointer $converted is rw)
+    is native(&duckdb-lib) is symbol('duckdb_destroy_arrow_converted_schema') { }
+
+sub error-data-has-error(Pointer $err --> bool)
+    is native(&duckdb-lib) is symbol('duckdb_error_data_has_error') { }
+sub error-data-message(Pointer $err --> Pointer)
+    is native(&duckdb-lib) is symbol('duckdb_error_data_message') { }
+sub destroy-error-data(Pointer $err is rw)
+    is native(&duckdb-lib) is symbol('duckdb_destroy_error_data') { }
+
+#| Read a NUL terminated UTF-8 string out of foreign memory.
+sub cstr(Pointer $p --> Str)
+{
+    return '' unless $p.defined && $p.Int;
+    my $ca = nativecast(CArray[uint8], $p);
+    my $buf = Buf.new;
+    my int $i = 0;
+    while $ca[$i] != 0 {
+        $buf.push: $ca[$i];
+        $i++;
+    }
+    $buf.decode('utf-8');
+}
+
+#| Copy a Raku string into foreign memory and hand back its address.
+#|
+#| `CArray[Str].allocate` refuses to build an array of `Str` at all (it wants a
+#| concrete initial value and then rejects NUL), and `nativecast(Pointer, $str)`
+#| does not exist, so the bytes are written by hand.  The returned buffer is
+#| pushed onto `@keep` so it outlives the native call that reads it.
+sub c-alloc-str(Str:D $s, @keep --> Pointer)
+{
+    my $bytes = $s.encode('utf-8');
+    my $ca = CArray[uint8].allocate($bytes.bytes + 1);
+    my int $i = 0;
+    for $bytes.list -> $b { $ca[$i++] = $b; }
+    $ca[$i] = 0;
+    @keep.push: $ca;
+    nativecast(Pointer, $ca);
+}
+
+#| Turn a `duckdb_error_data` into a die, or into nothing when it is clean.
+#|
+#| Two traps live here.  A non-NULL return is *not* proof of failure -- the
+#| struct is allocated either way and `has_error` is the real answer.  And the
+#| out-parameters of these calls must be passed as `CArray[Pointer]`; handing
+#| over `nativecast(Pointer, $carray)` instead gets a NULL return with the out
+#| slot still empty, which then fails much later inside a different function
+#| with `Invalid argument(s) to duckdb_data_chunk_to_arrow`.
+sub check-arrow-call(Pointer $err, Str:D $what)
+{
+    return if $err.defined && $err.Int == 0;
+    my Bool $bad = error-data-has-error($err).Bool;
+    my Str $msg = $bad ?? cstr(error-data-message($err)) !! '';
+    my Pointer $tmp = $err;
+    destroy-error-data($tmp);
+    die "$what failed: $msg" if $bad;
+}
 
 # The release callback is only known at run time, so it is called through the
 # C shim when one could be built (see DB::DuckDB::ArrowShim): invoking a raw
@@ -115,6 +200,56 @@ sub release-array(Pointer $addr --> Nil)
 
     note "ARROW DEBUG: raku release (no shim)" if %*ENV<DB_DUCKDB_ARROW_DEBUG>;
     raku-release($addr);
+}
+
+# The schema release has to go through its own shim entry point.  The two
+# structs do *not* share a layout: ArrowArray opens with five int64 fields so
+# its callback sits at offset 64, while ArrowSchema opens with three pointers
+# so its callback sits at offset 56.  Calling the array release on a schema
+# jumps through `dictionary` instead and takes the process down.
+my $SHIM-SCHEMA-RELEASE;
+my Bool $SHIM-SCHEMA-PROBED = False;
+
+sub shim-schema-release-fn()
+{
+    return Nil if %*ENV<DB_DUCKDB_NO_ARROW_SHIM>;
+    return $SHIM-SCHEMA-RELEASE if $SHIM-SCHEMA-PROBED;
+    $SHIM-SCHEMA-PROBED = True;
+
+    my $lib = try { DB::DuckDB::ArrowShim::shim-lib() } // '';
+    return $SHIM-SCHEMA-RELEASE = Nil unless $lib.chars;
+
+    $SHIM-SCHEMA-RELEASE = try {
+        my $mod = (require ::('DB::DuckDB::ArrowShim::Native'));
+        my &release = $mod.WHO<&dkd-arrow-schema-release>;
+        &release.defined ?? &release !! Nil;
+    };
+}
+
+sub raku-release-schema(Pointer $addr --> Nil)
+{
+    my $schema = nativecast(ArrowSchema, $addr);
+    my $fn = $schema.release-fn;
+    return unless $fn.defined && $fn.Int;
+
+    my $key = $fn.Int;
+    my $code = %RELEASE-CACHE{$key}
+        // $RELEASE-LOCK.protect: { %RELEASE-CACHE{$key} //= nativecast(:(Pointer), $fn) };
+
+    $code($addr);
+    Nil;
+}
+
+sub release-schema(Pointer $addr --> Nil)
+{
+    with shim-schema-release-fn() -> &release {
+        note "ARROW DEBUG: shim schema release" if %*ENV<DB_DUCKDB_ARROW_DEBUG>;
+        release($addr);
+        return;
+    }
+
+    note "ARROW DEBUG: raku schema release (no shim)" if %*ENV<DB_DUCKDB_ARROW_DEBUG>;
+    raku-release-schema($addr);
 }
 
 constant ARROW-ARRAY-SIZE = 80;   # 4 x int64 + 6 x pointer
@@ -275,6 +410,217 @@ class Chunk is export {
     }
 }
 
+#| A whole-result Arrow schema.
+#|
+#| The root is a struct array whose children are the columns, each carrying an
+#| Arrow format string: `l` int64, `g` double, `u` utf8, `b` boolean, `tdD`
+#| date32, `tsm:` timestamp[ms], `+l` list, `+s` struct, `+m` map.
+#|
+#| This is the half a `RecordBatch._import_from_c(array_addr, schema_addr)`
+#| needs on the other end -- without it the buffers are untyped.
+class Schema is export {
+    has ArrowSchema $!root;
+    has Pointer $!addr;
+    has $!holder;              # keeps the backing allocation alive
+    has Bool $!freed = False;
+
+    #| Everything the schema borrows from, released only in `.free`.
+    #|
+    #| `duckdb_to_arrow_schema` does not copy the format strings or the child
+    #| array: they point into the arrow options and the logical types it was
+    #| built from.  Freeing those right after the call (which is what 1.1.0
+    #| did at first) leaves a schema that still reads its root format and then
+    #| segfaults the moment a child is touched.
+    has $!owned-options;       # untyped: child nodes carry nothing
+    has @!owned-types;
+
+    submethod BUILD(:$!root!, :$!addr!, :$!holder, :$!owned-options, :@!owned-types) { }
+
+    #| Arrow format string of this node (`+s` for the root).
+    method format(--> Str) { cstr($!root.format) }
+    #| Field name (`""` for the root).
+    method name(--> Str) { cstr($!root.name) }
+    #| Number of child nodes: the column count, on the root.
+    method n-children(--> Int) { $!root.n-children.Int }
+
+    #| Address of the root ArrowSchema struct (for low-level callers).
+    method addr(--> Pointer) { $!addr }
+
+    #| Child node `$i`; dies when the index is out of range.
+    method column(int $i --> Schema)
+    {
+        die "column $i out of range (0..{$!root.n-children - 1})"
+            if $i < 0 || $i >= $!root.n-children;
+        my $base = $!root.children;
+        my $p = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $i))[0];
+        Schema.new(root => nativecast(ArrowSchema, $p), addr => $p);
+    }
+
+    #| Every child node, in column order.
+    method children(--> List)
+    {
+        (^self.n-children).map({ self.column($_) }).List;
+    }
+
+    #| `name` and `format` per column, descending into `children` for nested
+    #| types.  Enough to check a schema without walking the tree by hand.
+    method fields(--> List)
+    {
+        self.children.map(-> $c {
+            my %f = name => $c.name, format => $c.format;
+            %f<children> = $c.fields if $c.n-children;
+            %f;
+        }).List;
+    }
+
+    #| Hand the schema back to its producer; idempotent.
+    #|
+    #| Goes through `release-schema`, not `release-array`: the callbacks sit at
+    #| different offsets in the two structs, and using the array path here
+    #| jumps through the schema's `dictionary` pointer.
+    method free(--> Nil)
+    {
+        return if $!freed;
+        $!freed = True;
+
+        release-schema($!addr)
+            if $!root.release-fn.defined && $!root.release-fn.Int;
+
+        # Order matters: the schema points into both of these, so it goes
+        # first and they go after.
+        if $!owned-options.defined && $!owned-options.Int {
+            my Pointer $o = $!owned-options;
+            destroy-arrow-options($o);
+        }
+        for @!owned-types -> $lt {
+            my $t = $lt;
+            duckdb-destroy-logical-type($t);
+        }
+        Nil;
+    }
+
+    method gist(--> Str)
+    {
+        my @lines = 'struct {';
+        for self.fields -> %f {
+            my $tag = %f<children> ?? '  (' ~ %f<children>.elems ~ ' nested)' !! '';
+            @lines.push: "  {%f<name>}: {%f<format>}$tag";
+        }
+        @lines.push: '}';
+        @lines.join("\n");
+    }
+}
+
+#| Arrow schema for a whole result.  Works whether or not the result has any
+#| chunks -- an empty table still has a schema, which is exactly the case a
+#| chunk-derived schema cannot answer.
+our sub arrow-schema(DB::DuckDB::Result $result --> Schema) is export
+{
+    my $raw = $result.raw;
+    my uint64 $n = duckdb-column-count($raw);
+
+    my $opts = result-arrow-options($raw);
+    die 'could not read arrow options from the result'
+        unless $opts.defined && $opts.Int;
+
+    my $types = CArray[Pointer].allocate($n);
+    my $names = CArray[Pointer].allocate($n);
+    my @keep-str;              # keeps the name buffers alive
+    my @logical;               # ownership passes to the Schema on success
+
+    # Failure cleanup only.  A `LEAVE` phaser cannot do this job: it runs on
+    # the normal return path too, and freeing the options there is exactly what
+    # leaves a live schema pointing at released memory.
+    CATCH {
+        default {
+            for @logical -> $lt {
+                my $t = $lt;
+                duckdb-destroy-logical-type($t);
+            }
+            my Pointer $o = $opts;
+            destroy-arrow-options($o);
+            .rethrow;
+        }
+    }
+
+    for ^$n -> uint64 $i {
+        my $lt = duckdb-column-logical-type($raw, $i);
+        @logical.push: $lt;
+        $types[$i] = nativecast(Pointer, $lt);
+        $names[$i] = c-alloc-str(cstr(duckdb-column-name($raw, $i)), @keep-str);
+    }
+
+    my $holder = CArray[uint8].allocate(ARROW-ARRAY-SIZE);
+    my Pointer $addr = nativecast(Pointer, $holder);
+    check-arrow-call(
+        to-arrow-schema($opts, nativecast(Pointer, $types),
+                        nativecast(Pointer, $names), $n, $addr),
+        'duckdb_to_arrow_schema',
+    );
+
+    my $root = nativecast(ArrowSchema, $addr);
+    die 'arrow schema conversion produced no release callback'
+        unless $root.release-fn.defined && $root.release-fn.Int;
+
+    Schema.new(root => $root, addr => $addr, holder => $holder,
+               owned-options => $opts, owned-types => @logical);
+}
+
+#| Every chunk of `$result` together with the result's schema, which is built
+#| once and reused.  This is the shape a RecordBatch importer wants: one
+#| schema, many arrays.
+our sub with-arrow-table(DB::DuckDB::Result $result, &code --> Nil) is export
+{
+    my $schema = arrow-schema($result);
+    LEAVE $schema.free;
+
+    my uint64 $n = duckdb-result-chunk-count($result.raw);
+    for ^$n -> uint64 $ci {
+        my $chunk = arrow-chunk($result, $ci);
+        LEAVE $chunk.free;
+        code($schema, $chunk, $ci);
+    }
+    Nil;
+}
+
+#| Convert a foreign Arrow schema into DuckDB's type map.
+#|
+#| Returns a `duckdb_arrow_converted_schema` to hand to `arrow-import-chunk`;
+#| release it with `arrow-destroy-converted` when done.
+our sub arrow-import-schema(DuckDB-Connection $conn, Pointer $schema --> Pointer) is export
+{
+    my $out = CArray[Pointer].allocate(1);
+    check-arrow-call(schema-from-arrow($conn, $schema, $out),
+                     'duckdb_schema_from_arrow');
+    die 'duckdb_schema_from_arrow returned no converted schema'
+        unless $out[0].defined && $out[0].Int;
+    $out[0];
+}
+
+#| Convert a foreign Arrow array into a DuckDB data chunk.
+#|
+#| The array's ownership passes to the chunk, so the caller must not release
+#| the array afterwards.  The returned chunk belongs to the caller and must be
+#| destroyed with `duckdb-destroy-data-chunk`.
+our sub arrow-import-chunk(DuckDB-Connection $conn, Pointer $array, Pointer $converted --> Pointer) is export
+{
+    my $out = CArray[Pointer].allocate(1);
+    check-arrow-call(chunk-from-arrow($conn, $array, $converted, $out),
+                     'duckdb_data_chunk_from_arrow');
+    die 'duckdb_data_chunk_from_arrow returned no chunk'
+        unless $out[0].defined && $out[0].Int;
+    $out[0];
+}
+
+#| Release a converted schema obtained from `arrow-import-schema`.
+our sub arrow-destroy-converted(Pointer $converted --> Nil) is export
+{
+    return unless $converted.defined && $converted.Int;
+    my Pointer $c = $converted;
+    destroy-arrow-converted-schema($c);
+    Nil;
+}
+
 #| Convert chunk `$idx` of `$result` into an arrow struct array.  The caller
 #| owns the result and must call `.free` on the returned object.
 our sub arrow-chunk(DB::DuckDB::Result $result, uint64 $idx --> Chunk) is export
@@ -288,7 +634,18 @@ our sub arrow-chunk(DB::DuckDB::Result $result, uint64 $idx --> Chunk) is export
     # (DuckDB would write into a temporary, leaving the release pointer unset).
     my $holder = CArray[uint8].allocate(ARROW-ARRAY-SIZE);
     my Pointer $addr = nativecast(Pointer, $holder);
-    chunk-to-arrow(result-arrow-options($raw), $chunk, $addr);
+
+    # Options were leaked on every call before 1.1.0: the struct is allocated
+    # by duckdb_result_get_arrow_options and nothing ever freed it, so a long
+    # arrow loop grew without bound for a reason unrelated to the data.
+    my $opts = result-arrow-options($raw);
+    LEAVE {
+        my Pointer $o = $opts;
+        destroy-arrow-options($o);
+    }
+
+    check-arrow-call(chunk-to-arrow($opts, $chunk, $addr),
+                     'duckdb_data_chunk_to_arrow');
 
     # duckdb_result_get_chunk hands back a chunk that the *caller* owns (the
     # duckdb.h contract says to destroy it), and the Arrow conversion copies

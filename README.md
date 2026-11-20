@@ -42,7 +42,9 @@ changed since 0.9.2 - 1.0 adds the packaging and the compatibility promise, not 
   `:hive-partitioning`, `:columns`, `:stream`), `write-parquet` (a table or a query, with
   compression / row-group-size / partitioning), `parquet-metadata`, `parquet-schema`,
   `parquet-row-groups`
-* `DB::DuckDB::Arrow`: `arrow-chunk`, `with-arrow-chunks` — Arrow C data interface views, no Arrow extension and no NanoArrow
+* `DB::DuckDB::Arrow`: `arrow-chunk`, `with-arrow-chunks`, `arrow-schema`,
+  `with-arrow-table`, `arrow-import-schema`, `arrow-import-chunk` — both halves of the
+  Arrow C data interface, no Arrow extension and no NanoArrow
 
 Results are read chunk by chunk out of the vectors and decoded in Raku (`DB::DuckDB::Decoder`),
 because 2.0 stopped rendering several types through `duckdb_value_varchar`. `VARCHAR` columns
@@ -480,15 +482,52 @@ with-arrow-chunks($r, -> $c, $i { ... });  # frees every chunk for you
 chunk on the way out, so nothing leaks if the block dies. Chunks are numbered
 the same way as `arrow-chunk`.
 
+### Schemas
+
+An array with no schema is a bag of buffers whose types nobody can name, so
+`arrow-schema` returns the other half:
+
+```raku
+my $schema = arrow-schema($r);        # works even when the result has no chunks
+say $schema.format;                   # '+s' -- the root is a struct array
+say $schema.n-children;               # the column count
+say $schema.column(0).format;         # 'l' BIGINT, 'u' VARCHAR, 'tdD' DATE,
+                                      # 'd:10,2,128' DECIMAL, '+l' LIST, ...
+say $schema.column(7).children;       # nested types recurse
+say $schema.fields;                   # name + format per column
+say $schema.gist;
+$schema.free;                         # frees the schema and everything it borrowed
+
+with-arrow-table($r, -> $schema, $chunk, $i { ... });   # one schema, every chunk
+```
+
+`with-arrow-table` builds the schema once and pairs it with each chunk, which
+is the shape a `RecordBatch` importer wants. Both it and `arrow-schema` free
+the schema on the way out.
+
+The schema is built from the *result's* logical types rather than from a data
+chunk, so a `WHERE false` query still describes its columns -- something a
+chunk-derived schema cannot answer.
+
+Going the other way, `arrow-import-schema` and `arrow-import-chunk` feed a
+foreign `ArrowSchema` + `ArrowArray` pair back into DuckDB (release the type
+map with `arrow-destroy-converted`). Array ownership moves into the chunk, so
+the caller must not release the array afterwards.
+
+There is no `LOAD arrow` and no NanoArrow dependency: the Arrow C data interface
+is a pair of fixed-layout structs, so `ArrowArray` / `ArrowSchema` are declared
+directly as `repr('CStruct')`. Their layouts are **not** interchangeable --
+`ArrowArray` opens with five `int64` fields and puts its release callback at
+offset 64, `ArrowSchema` opens with three pointers and puts it at 56. Sharing
+one release path between them reads `dictionary` as a function pointer and
+takes the process down, which is why the shim exports a separate
+`dkd_arrow_schema_release`.
+
 `Column` gives typed access without boxing: `.ints`, `.int32s`, `.nums`,
 `.bools`, `.strs` (each returns a `List`), `.is-null($i)`, `.children` for
 recursing into `LIST`/`STRUCT`, plus the raw `.buffer($j)` pointer and
 `.length` for talking to something that wants the buffers themselves. `Chunk`
 also exposes `.addr` for the `ArrowArray*` struct.
-
-There is no `LOAD arrow` and no NanoArrow dependency: the Arrow C data interface
-is two ten-field structs, so `ArrowArray` / `ArrowSchema` are declared directly
-as `repr('CStruct')`.
 
 This is not a faster read path. `strs` has to follow the offset buffer and copy
 each value out, which on 200k rows is 6.3 s against 1.7 s for the bulk
