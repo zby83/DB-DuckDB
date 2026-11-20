@@ -12,7 +12,7 @@ use DB::DuckDB::Arrow;
 my $db = DB::DuckDB.new;
 my $conn = $db.connect;
 
-plan 37;
+plan 40;
 
 my $res = $conn.query(q{SELECT
     1::BIGINT                      AS id,
@@ -67,6 +67,11 @@ $schema.free;
 $schema.free;
 pass 'free is idempotent';
 
+# Reading a freed schema used to be a segfault, not an error: the struct and
+# every name it points at belong to the producer once released.  A clear die
+# is the difference between "your code is wrong" and "the interpreter crashed".
+ok dies({ $schema.format }), 'a freed schema refuses to be read';
+
 # Freeing the schema must not poison the connection.  This is the regression
 # that mattered: the first implementation reused the ArrowArray release path,
 # which reads offset 64 -- on a schema that is `dictionary`, not `release`, so
@@ -95,18 +100,36 @@ is $conn.query('SELECT 7 AS x').arrays.List[0][0], 7,
     my $q = $conn.query('SELECT i::BIGINT AS i, i * 2 AS j FROM range(5000) t(i)');
     my $chunks = 0;
     my $rows = 0;
-    my $seen-schema;
+    my @names;
+    # The schema belongs to the callback: `with-arrow-table` frees it on the
+    # way out.  Reading it afterwards is what used to crash the process here,
+    # so anything a caller wants to keep has to be copied out inside the loop.
     with-arrow-table($q, -> $sch, $ch, $idx {
         $chunks++;
         $rows += $ch.length;
-        $seen-schema = $sch;
+        @names = $sch.fields.map(*<name>).List;
         is $ch.columns, $sch.n-children,
             "chunk $idx carries one array per schema field";
     });
     is $chunks, 3, 'three 2048-row chunks';
     is $rows, 5000, 'every row accounted for';
-    is $seen-schema.fields.map(*<name>).join(','), 'i,j',
-        'the schema names the columns in order';
+    is @names.join(','), 'i,j', 'the schema names the columns in order';
+}
+
+# `duckdb_to_arrow_schema` copies the child *pointers* but not the bytes they
+# point at, so the name buffers have to be owned by the Schema.  Holding them
+# in a local array instead (what 1.1.0 did) means a GC cycle after the call
+# leaves every name dangling -- fine on Windows by luck, a segfault on Linux.
+{
+    my $s = arrow-schema($conn.query(
+        'SELECT 1::BIGINT AS alpha, 2::DOUBLE AS beta'));
+    my @before = $s.fields.map(*<name>).List;
+    for ^2000 { my $junk = Buf.allocate(4096) }
+    $*VM.request-garbage-collection;
+    is-deeply $s.fields.map(*<name>).List, @before.List,
+        'column names survive a garbage collection';
+    is $s.column(1).name, 'beta', 'and the deep nodes read back too';
+    $s.free;
 }
 
 # Round trip: DuckDB's own schema and array go back in through the import

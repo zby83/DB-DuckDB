@@ -434,21 +434,44 @@ class Schema is export {
     has $!owned-options;       # untyped: child nodes carry nothing
     has @!owned-types;
 
-    submethod BUILD(:$!root!, :$!addr!, :$!holder, :$!owned-options, :@!owned-types) { }
+    #| Every column name, as the `CArray[uint8]` buffers the child schemas
+    #| point at, plus the pointer array handed to `duckdb_to_arrow_schema`.
+    #|
+    #| `duckdb_to_arrow_schema` stores the name *pointers* into the children
+    #| and copies no bytes.  Holding them in a local `@keep-str` (what 1.1.0
+    #| did) leaves the schema reading memory that GC may reclaim as soon as
+    #| the function returns: on Linux that is an immediate SIGSEGV the moment
+    #| a name is touched, while on Windows the freed block usually still reads
+    #| back correctly, so the bug only showed up on one platform.
+    has $!owned-strings;
+    has $!names;
+
+    submethod BUILD(:$!root!, :$!addr!, :$!holder, :$!owned-options,
+                    :@!owned-types, :$!owned-strings, :$!names) { }
+
+    #| Guard every reader: after `.free` the struct and everything it points
+    #| at belongs to the producer.  Reading it is undefined behaviour that
+    #| reads as a segfault rather than an error, so say what happened.
+    method !alive(--> Nil)
+    {
+        die 'this arrow schema has already been freed'
+            if $!freed;
+    }
 
     #| Arrow format string of this node (`+s` for the root).
-    method format(--> Str) { cstr($!root.format) }
+    method format(--> Str) { self!alive; cstr($!root.format) }
     #| Field name (`""` for the root).
-    method name(--> Str) { cstr($!root.name) }
+    method name(--> Str) { self!alive; cstr($!root.name) }
     #| Number of child nodes: the column count, on the root.
-    method n-children(--> Int) { $!root.n-children.Int }
+    method n-children(--> Int) { self!alive; $!root.n-children.Int }
 
     #| Address of the root ArrowSchema struct (for low-level callers).
-    method addr(--> Pointer) { $!addr }
+    method addr(--> Pointer) { self!alive; $!addr }
 
     #| Child node `$i`; dies when the index is out of range.
     method column(int $i --> Schema)
     {
+        self!alive;
         die "column $i out of range (0..{$!root.n-children - 1})"
             if $i < 0 || $i >= $!root.n-children;
         my $base = $!root.children;
@@ -562,8 +585,12 @@ our sub arrow-schema(DB::DuckDB::Result $result --> Schema) is export
     die 'arrow schema conversion produced no release callback'
         unless $root.release-fn.defined && $root.release-fn.Int;
 
+    # `$types` and `$names` are done being read once the call returns, but the
+    # name *buffers* they point at are not: the children borrowed those
+    # pointers, so the Schema has to own them for as long as it lives.
     Schema.new(root => $root, addr => $addr, holder => $holder,
-               owned-options => $opts, owned-types => @logical);
+               owned-options => $opts, owned-types => @logical,
+               owned-strings => @keep-str, names => $names);
 }
 
 #| Every chunk of `$result` together with the result's schema, which is built

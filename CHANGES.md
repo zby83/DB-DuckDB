@@ -6,6 +6,29 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.1.1 - 2026-11-20
+
+Fixes a segfault that only reproduced on Linux: reading a schema after
+`with-arrow-table` returned, or after an explicit `.free`, killed the process
+instead of raising.
+
+### Fixed
+
+* **A `Schema` now owns the column-name buffers it hands to DuckDB.**
+  `duckdb_to_arrow_schema` copies the format strings but only stores the
+  *pointers* from the `names` array, so holding those buffers in a local
+  `@keep-str` left every child name pointing at memory the GC was free to
+  reclaim the moment `arrow-schema` returned. They are kept on the schema and
+  released with it.
+* **Reading a freed schema dies instead of dereferencing junk.** `.format`,
+  `.name`, `.n-children`, `.addr`, `.column` and everything built on them
+  (`children`, `fields`, `gist`) check the freed flag first. `.free` stays
+  idempotent, so a second call is still a no-op.
+* `t/17-arrow-schema.rakutest` no longer reads the schema outside the
+  `with-arrow-table` block it came from; it copies the names out inside the
+  callback the way a caller has to, and gains two regressions: a freed schema
+  refuses to be read, and the names survive a forced garbage collection.
+
 ## 1.1.0 - 2026-11-20
 
 Arrow gains its missing half: `DB::DuckDB::Arrow` could export buffers but not
