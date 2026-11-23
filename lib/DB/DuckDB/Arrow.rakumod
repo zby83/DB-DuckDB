@@ -295,7 +295,12 @@ class Column is export {
         my $base = $!arr.buffers;
         return Pointer unless $base.defined && $base.Int;
         return Pointer if $j >= $!arr.n-buffers;
-        nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $j))[0] // Pointer;
+        my $slot = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $j))[0];
+        return Pointer unless $slot.defined && $slot.Int;
+        # rakupp hands back a CArray[int64] element where MoarVM produces a
+        # Pointer; normalise both to a real Pointer before it reaches a
+        # Pointer-typed attribute or return slot.
+        Pointer.new($slot.Int);
     }
 
     #| The child arrays as `Column` objects, in Arrow order.
@@ -305,7 +310,8 @@ class Column is export {
         return () unless $base.defined && $base.Int;
         my @kids;
         for ^$!arr.n-children -> int $i {
-            my $p = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $i))[0];
+            my $raw = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $i))[0];
+            my $p = Pointer.new($raw.Int);
             @kids.push: Column.new(arr => nativecast(ArrowArray, $p), addr => $p);
         }
         @kids.List;
@@ -393,7 +399,8 @@ class Chunk is export {
         die "column $i out of range (0..{$!root.n-children - 1})"
             if $i < 0 || $i >= $!root.n-children;
         my $base = $!root.children;
-        my $p = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $i))[0];
+        my $raw = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $i))[0];
+        my $p = Pointer.new($raw.Int);
         Column.new(arr => nativecast(ArrowArray, $p), addr => $p);
     }
 
@@ -475,7 +482,8 @@ class Schema is export {
         die "column $i out of range (0..{$!root.n-children - 1})"
             if $i < 0 || $i >= $!root.n-children;
         my $base = $!root.children;
-        my $p = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $i))[0];
+        my $raw = nativecast(CArray[Pointer], Pointer.new($base.Int + 8 * $i))[0];
+        my $p = Pointer.new($raw.Int);
         Schema.new(root => nativecast(ArrowSchema, $p), addr => $p);
     }
 
@@ -621,7 +629,7 @@ our sub arrow-import-schema(DuckDB-Connection $conn, Pointer $schema --> Pointer
                      'duckdb_schema_from_arrow');
     die 'duckdb_schema_from_arrow returned no converted schema'
         unless $out[0].defined && $out[0].Int;
-    $out[0];
+    Pointer.new($out[0].Int);
 }
 
 #| Convert a foreign Arrow array into a DuckDB data chunk.
@@ -636,7 +644,7 @@ our sub arrow-import-chunk(DuckDB-Connection $conn, Pointer $array, Pointer $con
                      'duckdb_data_chunk_from_arrow');
     die 'duckdb_data_chunk_from_arrow returned no chunk'
         unless $out[0].defined && $out[0].Int;
-    $out[0];
+    Pointer.new($out[0].Int);
 }
 
 #| Release a converted schema obtained from `arrow-import-schema`.

@@ -1,4 +1,4 @@
-﻿use DB::DuckDB;
+use DB::DuckDB;
 
 # Streaming robustness: 120 short streams drained, 40 abandoned mid-way (the
 # worker must be joined and its queued chunk destroyed), 40 drained twice

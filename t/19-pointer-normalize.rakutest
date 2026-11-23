@@ -1,0 +1,36 @@
+use v6.d;
+use Test;
+use NativeCall;
+use DB::DuckDB;
+use DB::DuckDB::Arrow;
+
+# rakupp returns a CArray[int64] element where MoarVM hands back a Pointer
+# when indexing CArray[Pointer].  Arrow's child/buffer accessors must
+# normalise both shapes, or a Pointer-typed attribute blows up at assignment
+# time and the first Arrow IPC write dies before emitting even its magic.
+
+my $db = DB::DuckDB.new;
+my $conn = $db.connect;
+plan 8;
+
+my $res = $conn.query(q{SELECT i::BIGINT AS i, 'x' || i::VARCHAR AS s
+                        FROM range(3) t(i)});
+
+my $schema = arrow-schema($res);
+isa-ok $schema.column(0), DB::DuckDB::Arrow::Schema,
+    'schema child is a Schema on both backends';
+is $schema.column(0).format, 'l', 'child keeps its Arrow format';
+is $schema.children.elems, 2, 'all children can be walked';
+
+my $chunk = arrow-chunk($res, 0);
+isa-ok $chunk.column(0), DB::DuckDB::Arrow::Column,
+    'chunk child is a Column on both backends';
+is $chunk.column(0).length, 3, 'chunk child keeps its length';
+is $chunk.column(1).length, 3, 'second chunk child can be walked';
+
+my $buf = $chunk.column(0).buffer(0);
+isa-ok $buf, Pointer, 'value buffer is a real Pointer on both backends';
+ok $buf.Int > 0, 'value buffer points somewhere';
+
+$chunk.free;
+$schema.free;

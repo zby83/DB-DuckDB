@@ -1,4 +1,4 @@
-﻿use Test;
+use Test;
 use DB::DuckDB;
 
 # Digest of a VARCHAR column as seen through the driver: the two code paths

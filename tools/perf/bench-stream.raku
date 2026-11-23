@@ -1,4 +1,4 @@
-﻿use DB::DuckDB;
+use DB::DuckDB;
 
 # Streaming read: does prefetching the next chunk while the current one is
 # being decoded actually pay off?  Two workloads, because the answer depends

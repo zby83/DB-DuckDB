@@ -1,4 +1,4 @@
-﻿#| A five-line tour: in-memory database, a query, a column view, an appender.
+#| A five-line tour: in-memory database, a query, a column view, an appender.
 #|
 #|     raku -Ilib examples/quickstart.raku
 use DB::DuckDB;

@@ -1,4 +1,4 @@
-﻿use DB::Connection;
+use DB::Connection;
 use DB::DuckDB::Native;
 use DB::DuckDB::Error;
 use DB::DuckDB::Statement;

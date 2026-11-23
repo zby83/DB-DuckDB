@@ -1,4 +1,4 @@
-﻿use NativeCall;
+use NativeCall;
 use DB::Statement;
 use DB::DuckDB::Native;
 use DB::DuckDB::Error;

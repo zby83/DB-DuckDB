@@ -1,4 +1,4 @@
-﻿#| Native binding for resources/duckdb-varchar-shim.c.
+#| Native binding for resources/duckdb-varchar-shim.c.
 #|
 #| Deliberately a separate module from DB::DuckDB::VarcharShim: loading this
 #| one requires the compiled library to exist, and Result loads it with a

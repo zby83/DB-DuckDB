@@ -1,4 +1,4 @@
-﻿#| A zero-copy, column oriented view over a materialised result.
+#| A zero-copy, column oriented view over a materialised result.
 #|
 #| Why
 #| ===
