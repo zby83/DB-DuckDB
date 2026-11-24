@@ -6,6 +6,19 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.2.2 - 2026-11-24
+
+Dependency maintenance for the DuckDB 2.0 LTS Windows build.
+
+### Changed
+
+* Require `Alien::Libduckdb:ver<1.2.1+>`. That release installs the official
+  `windows_amd64` prebuilt DLL by default instead of silently falling back to
+  a MinGW source build, so DuckDB core extensions such as `excel` can be
+  loaded (`INSTALL excel` no longer 404s).
+* No C API or public Raku API change: the binding still targets DuckDB 2.x,
+  and all 19 test files / 618 assertions pass against the official v2.0.0 DLL.
+
 ## 1.2.0 - 2026-11-20
 
 SQL is now classified by DuckDB's own parser instead of by whoever is calling
