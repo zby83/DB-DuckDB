@@ -232,7 +232,8 @@ my sub nested-text($value --> Str) {
 #------------------------------------------------------------------------
 
 #| Build a reader for one vector.  Returns a Callable: (uint64 $row) --> Mu.
-sub build-decoder(DuckDB-Vector $vector, DuckDB-Logical-Type $type is copy --> Callable) is export
+sub build-decoder(DuckDB-Vector $vector, DuckDB-Logical-Type $type is copy,
+                 Bool :$typed = False --> Callable) is export
 {
     my int32 $id = duckdb-get-type-id($type);
 
@@ -436,9 +437,16 @@ sub build-decoder(DuckDB-Vector $vector, DuckDB-Logical-Type $type is copy --> C
     if $id == DUCKDB_TYPE_LIST {
         my $child-type = duckdb-list-type-child-type($type);
         my $child-vec  = duckdb-list-vector-get-child($vector);
-        my &child = build-decoder($child-vec, $child-type);
+        my &child = build-decoder($child-vec, $child-type, :$typed);
         duckdb-destroy-logical-type($child-type);
         my $u64 = nativecast(CArray[uint64], $data);
+        if $typed {
+            return finish(sub (uint64 $r) {
+                my UInt $offset = $u64[$r * 2].UInt;
+                my UInt $length = $u64[$r * 2 + 1].UInt;
+                ([&child($offset + $_) for ^$length]).List;
+            });
+        }
         return finish(sub (uint64 $r) {
             my UInt $offset = $u64[$r * 2].UInt;
             my UInt $length = $u64[$r * 2 + 1].UInt;
@@ -450,8 +458,13 @@ sub build-decoder(DuckDB-Vector $vector, DuckDB-Logical-Type $type is copy --> C
         my $child-type = duckdb-array-type-child-type($type);
         my Int $count   = duckdb-array-type-array-size($type);
         my $child-vec   = duckdb-array-vector-get-child($vector);
-        my &child = build-decoder($child-vec, $child-type);
+        my &child = build-decoder($child-vec, $child-type, :$typed);
         duckdb-destroy-logical-type($child-type);
+        if $typed {
+            return finish(sub (uint64 $r) {
+                ([&child($r * $count + $_) for ^$count]).List;
+            });
+        }
         return finish(sub (uint64 $r) {
             my @items = (&child($r * $count + $_) for ^$count);
             '[' ~ @items.map({ nested-text($_) }).join(', ') ~ ']';
@@ -467,10 +480,20 @@ sub build-decoder(DuckDB-Vector $vector, DuckDB-Logical-Type $type is copy --> C
             my $child-type = duckdb-struct-type-child-type($type, $i);
             my $child-vec  = duckdb-struct-vector-get-child($vector, $i);
             @names.push: take-cstr-free(duckdb-struct-type-child-name($type, $i));
-            @children.push: build-decoder($child-vec, $child-type);
+            @children.push: build-decoder($child-vec, $child-type, :$typed);
             duckdb-destroy-logical-type($child-type);
         }
         my Bool $anonymous = !@names.first({ ($_ // '').chars });
+        if $typed {
+            return finish(sub (uint64 $r) {
+                if $anonymous {
+                    # anonymous ROW → positional Array
+                    return (@children.map({ $_($r) })).List;
+                }
+                my %h = map { @names[$_] => @children[$_]($r) }, ^$count;
+                %h;
+            });
+        }
         return finish(sub (uint64 $r) {
             my @vals = (^$count).map({ nested-text(@children[$_]($r)) });
             # DuckDB renders an unnamed ROW(...) as "(a, b)" and a named
@@ -488,11 +511,24 @@ sub build-decoder(DuckDB-Vector $vector, DuckDB-Logical-Type $type is copy --> C
         my $child-vec  = duckdb-list-vector-get-child($vector);
         my $key-vec    = duckdb-struct-vector-get-child($child-vec, 0);
         my $val-vec    = duckdb-struct-vector-get-child($child-vec, 1);
-        my &key-read   = build-decoder($key-vec, $key-type);
-        my &val-read   = build-decoder($val-vec, $value-type);
+        my &key-read   = build-decoder($key-vec, $key-type, :$typed);
+        my &val-read   = build-decoder($val-vec, $value-type, :$typed);
         duckdb-destroy-logical-type($key-type);
         duckdb-destroy-logical-type($value-type);
         my $u64 = nativecast(CArray[uint64], $data);
+        if $typed {
+            return finish(sub (uint64 $r) {
+                my UInt $offset = $u64[$r * 2].UInt;
+                my UInt $length = $u64[$r * 2 + 1].UInt;
+                my %h;
+                for ^$length -> $i {
+                    my $k = &key-read($offset + $i);
+                    my $v = &val-read($offset + $i);
+                    %h{$k} = $v;
+                }
+                %h;
+            });
+        }
         return finish(sub (uint64 $r) {
             my UInt $offset = $u64[$r * 2].UInt;
             my UInt $length = $u64[$r * 2 + 1].UInt;

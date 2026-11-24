@@ -1,0 +1,89 @@
+#| Nested type typed-decoding contract (DB::DuckDB 1.3.2)
+#|
+#| `column()` / `column-arrays` / `ColumnView.to-list(:typed)` 对嵌套列
+#| 必须返回 Hash/Array 真值而非文本。默认路径（不带 :typed）必须保持
+#| 与 DuckDB 原生 VARCHAR CAST 一致的文本，向后兼容。
+use lib 'lib';
+use Test;
+use DB::DuckDB;
+
+plan 18;
+
+my $db = DB::DuckDB.new;
+
+# -------- LIST -----------------------------------------------------------
+{
+    # 两列：LIST + 标量，用来确认 column() / column-views 不冲突
+    my $r = $db.query(q[
+        SELECT * FROM (
+            SELECT [10,20,30]::INT[] AS lst, 1 AS tag
+            UNION ALL
+            SELECT NULL, 2
+        )
+    ]);
+
+    # 默认 column() 走文本
+    my @ca = $r.column(0);
+    is @ca[0], '[10, 20, 30]', 'LIST 默认文本';
+    $r.free;
+
+    # column-views typed：只检查 LIST 列
+    my $r2 = $db.query(q[
+        SELECT * FROM (
+            SELECT [10,20,30]::INT[] AS lst, 1 AS tag
+            UNION ALL
+            SELECT NULL, 2
+        )
+    ]);
+    my $lst-cv = $r2.column-views[0];
+    my $v = $lst-cv.to-list(:typed);
+    is $lst-cv.type, 'LIST', 'LIST 类型识别正确';
+    ok $v[0] ~~ List, 'LIST typed 是 List';
+    is-deeply $v[0], (10, 20, 30).List, 'LIST typed 逐值一致';
+    ok $v[1] ~~ Any, 'LIST typed NULL 是 Any';
+    $r2.free;
+}
+
+# -------- STRUCT (named) + MAP ------------------------------------------
+{
+    my $r = $db.query(q[
+        SELECT * FROM (
+            SELECT {'x': 100, 'y': 'hi'} AS st, MAP(['k1','k2'], [1,2]) AS mp, 1 AS tag
+            UNION ALL
+            SELECT NULL, NULL, 2
+        )
+    ]);
+    my ($st-cv, $mp-cv) = $r.column-views[0, 1];
+
+    my $st-v = $st-cv.to-list(:typed);
+    ok $st-v[0] ~~ Hash, 'STRUCT typed 是 Hash';
+    is $st-v[0]<x>, 100, 'STRUCT typed 数值字段';
+    is $st-v[0]<y>, 'hi', 'STRUCT typed 字符串字段';
+    ok $st-v[1] ~~ Any, 'STRUCT typed NULL 是 Any';
+
+    my $mp-v = $mp-cv.to-list(:typed);
+    ok $mp-v[0] ~~ Hash, 'MAP typed 是 Hash';
+    is $mp-v[0]<k1>, 1, 'MAP typed k1';
+    is $mp-v[0]<k2>, 2, 'MAP typed k2';
+    ok $mp-v[1] ~~ Any, 'MAP typed NULL 是 Any';
+    $r.free;
+}
+
+# -------- ARRAY + LIST<STRUCT> 嵌套 --------------------------------------
+{
+    my $r = $db.query(q[
+        SELECT ARRAY_VALUE(1,2,3,4) AS ar,
+               [{'x':1}, {'x':2}]::STRUCT(x INT)[] AS nested
+    ]);
+    my ($ar-cv, $ns-cv) = $r.column-views;
+
+    my $ar-v = $ar-cv.to-list(:typed);
+    ok $ar-v[0] ~~ List, 'ARRAY typed 是 List';
+    is-deeply $ar-v[0], (1,2,3,4).List, 'ARRAY typed 值正确';
+
+    my $ns-v = $ns-cv.to-list(:typed);
+    ok $ns-v[0] ~~ List, 'LIST<STRUCT> typed 外是 List';
+    ok $ns-v[0][0] ~~ Hash, 'LIST<STRUCT> typed 内是 Hash';
+    is $ns-v[0][1]<x>, 2, 'LIST<STRUCT> typed 递归一致';
+    $r.free;
+}

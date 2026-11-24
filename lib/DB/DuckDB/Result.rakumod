@@ -1180,7 +1180,7 @@ class DB::DuckDB::Result does DB::Result
         }
 
         unless $done {
-            my &decoder = $decoder.defined ?? $decoder !! build-decoder($vec, $lt);
+            my &decoder = $decoder.defined ?? $decoder !! build-decoder($vec, $lt, :$typed);
             my uint64 $r = 0;
             loop (; $r < $size; $r++) { @dst.push: decoder($r) }
         }
