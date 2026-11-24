@@ -476,6 +476,12 @@ class DB::DuckDB::ColumnView
             my $hi = @!c[$s][$off * 2 + 1].Int;
             # Two's complement: the low word carries the same unsigned
             # weight either way, so signed and unsigned agree here.
+            # The high word does *not*: for a negative 128-bit value it is
+            # all ones (or close), and reading it as unsigned turns -1 into
+            # 2**128-1.  DECIMAL and HUGEINT are signed, so sign-extend by
+            # subtracting 2**64 from the high word first; UHUGEINT keeps the
+            # unsigned reading deliberately.
+            $hi -= 2 ** 64 if !self.is-unsigned && $hi >= 2 ** 63;
             return $hi * (2 ** 64) + $lo;
         }
         if $w < 8 && self.is-unsigned {

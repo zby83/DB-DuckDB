@@ -6,7 +6,7 @@ use DB::DuckDB;
 # conversion does, so each case compares the decoded value against
 # `cast(... as varchar)` coming from DuckDB itself.
 
-plan 6;
+plan 7;
 
 my $db = DB::DuckDB.new;
 
@@ -77,6 +77,33 @@ subtest 'NULL round trip' => {
     $r2.free;
     is $row2[0], '[1, NULL, 3]', 'list keeps NULL slot';
     is $row2[0].Str, '[1, NULL, 3]', 'rendered form is stable';
+};
+
+subtest '128-bit columns decode as signed' => {
+    plan 7;
+    # `.to-list` / `.at` read the raw buffers, while `Result.hashes` and
+    # `Result.row` go through DuckDB's text conversion.  The two paths must
+    # agree: a negative 128-bit value has an all-ones high word, and reading
+    # that word as unsigned turns -0.0001 into 3.4e34 (the bug Duckula hit
+    # when it started materialising DECIMAL columns through column views).
+    my @cases = (
+        "(-0.0001)::decimal(20,4)",
+        "12345678901234.5678::decimal(20,4)",
+        "(-1.234567890123456789)::decimal(38,18)",
+        "(-9223372036854775808)::bigint",
+        "(-1)::hugeint",
+        "(-170141183460469231731687303715884105727 - 1)::hugeint",
+        "340282366920938463463374607431768211455::uhugeint",
+    );
+    for @cases -> $e {
+        my $res = $db.query("select ($e) as v, cast(($e) as varchar) as t");
+        # `.column-views` 只能叫一次（第一个读者独占），一次全拿再取值。
+        my @views = $res.column-views;
+        my $got  = @views[0].to-list.List[0];
+        my $want = @views[1].to-list.List[0];
+        $res.free;
+        is ($got // 'Any').Str, ($want // 'Any').Str, $e;
+    }
 };
 
 subtest 'chunked result keeps its values' => {

@@ -6,6 +6,25 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.3.1 - 2026-11-24
+
+### Fixed
+
+* **Negative 128-bit values decoded as huge positives through column views.**
+  `ColumnView.int64` built a `HUGEINT` / `DECIMAL` from its two 64-bit words
+  without sign-extending the high word, so the two's complement of a negative
+  value read back as an unsigned number: `(-0.0001)::DECIMAL(20,4)` came out as
+  `34028236692093846346337460743176821.1455`, and `(-1)::HUGEINT` as
+  `340282366920938463463374607431768211455`. `Result.hashes` and `Result.row`
+  were unaffected (they go through DuckDB's text conversion), which is why the
+  existing type tests stayed green — the bug only showed up once a consumer
+  materialised columns from views (Duckula's `Frame.rows`, and through it
+  Rakuish's `Table.sql` results). `UHUGEINT` keeps the unsigned reading.
+
+  `t/03-types.rakutest` gains a `128-bit columns decode as signed` subtest that
+  compares `.column-views` values against `cast(... as varchar)` for negative
+  DECIMAL, negative HUGEINT and UHUGEINT.
+
 ## 1.3.0 - 2026-11-24
 
 Arrow IPC files are read and written by DuckDB instead of by a Raku codec.

@@ -1,8 +1,10 @@
 {
   "name": "DB::DuckDB",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "auth": "zef:skyter10086",
-  "authors": [ "skyter10086" ],
+  "authors": [
+    "skyter10086"
+  ],
   "api": "1",
   "raku": "6.d",
   "description": "DuckDB driver for the Raku DB interface - NativeCall binding over libduckdb",

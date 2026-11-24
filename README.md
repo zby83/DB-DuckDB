@@ -888,7 +888,7 @@ raku -Ilib t/20-arrow-file.rakutest     # Arrow IPC files: read/write, both form
                                         # compression, to-arrow-ipc, extension gate, errors
 ```
 
-20 files, 631 top-level assertions (800 counting subtests), green on Rakudo 2026.09,
+20 files, 632 top-level assertions (808 counting subtests), green on Rakudo 2026.09,
 Windows 11.
 
 No `prove` harness is required -- each file is a standalone `Test` script. To run the whole
