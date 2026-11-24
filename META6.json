@@ -1,6 +1,6 @@
 {
   "name": "DB::DuckDB",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "auth": "zef:skyter10086",
   "authors": [ "skyter10086" ],
   "api": "1",
@@ -40,13 +40,14 @@
     "DB::DuckDB::Appender": "lib/DB/DuckDB/Appender.rakumod",
     "DB::DuckDB::Decoder": "lib/DB/DuckDB/Decoder.rakumod",
     "DB::DuckDB::Parquet": "lib/DB/DuckDB/Parquet.rakumod",
-        "DB::DuckDB::Parser": "lib/DB/DuckDB/Parser.rakumod",
+    "DB::DuckDB::Parser": "lib/DB/DuckDB/Parser.rakumod",
     "DB::DuckDB::ShimCache": "lib/DB/DuckDB/ShimCache.rakumod",
     "DB::DuckDB::VarcharShim": "lib/DB/DuckDB/VarcharShim.rakumod",
     "DB::DuckDB::VarcharShim::Native": "lib/DB/DuckDB/VarcharShim/Native.rakumod",
     "DB::DuckDB::Arrow": "lib/DB/DuckDB/Arrow.rakumod",
     "DB::DuckDB::ArrowShim": "lib/DB/DuckDB/ArrowShim.rakumod",
-    "DB::DuckDB::ArrowShim::Native": "lib/DB/DuckDB/ArrowShim/Native.rakumod"
+    "DB::DuckDB::ArrowShim::Native": "lib/DB/DuckDB/ArrowShim/Native.rakumod",
+    "DB::DuckDB::ArrowFile": "lib/DB/DuckDB/ArrowFile.rakumod"
   },
   "resources": [
     "duckdb-result-shim.c",

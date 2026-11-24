@@ -32,6 +32,15 @@
 > 查清了来源并写进 README（原因见 §7.14）：它由 llvm-mingw 构建的 `libunwind.dll` 在 C++ 异常展开
 > 撞到 MoarVM 帧时打印，`exit` 仍为 0、断言全过；`tools/release-check.ps1` 现在先剥掉这类行再统计。
 > 1.0.0 里带 BOM 的那条提交信息也已改写（`b7d9855` → `444c0eb`），树内容一字未改，历史干净了。
+>
+> **1.3.0 补记**：Arrow IPC **文件**读写接上 DuckDB 的 `nanoarrow` 社区扩展，新增
+> `DB::DuckDB::ArrowFile` 与 `read-arrow` / `write-arrow` / `to-arrow-ipc` / `arrow-available` /
+> `nanoarrow-version`（5 万行 × 3 列实测：读 4 ms、写 44 ms，纯 Raku 编解码是 1.58 s / 2.79 s）。
+> 扩展按需 `LOAD`、默认**不联网安装**（`:install` 才 `INSTALL nanoarrow FROM community`）；
+> 读侧路径绑定、写侧路径/表名走既有引号规则；格式（file/stream）与压缩走白名单。
+> 三个实测坑写进了 §8.12：`batch_size` 受 2048 行向量下限约束、`to_arrow_ipc` 必须传子查询
+> 否则扩展内部断言、BLOB 默认解码是文本渲染（字节要走 `column-view($i).text.bytes-at($j)`）。
+> 19 → 20 个测试文件、618 → 631 条顶层断言（800 计子测试）。
 
 ---
 
@@ -425,6 +434,35 @@ worker 数不再恒等于核心数，而是 `min(上限, 核心数, $total div P
 原因：两个 pass 几乎全在 shim 内，而 **MoarVM 每进程同时只跑一个 NativeCall**，worker 只是排队等锁，
 额外付出线程调度开销。别再试第二次，除非换到能真正并行跑 native 的运行时。
 真要再快只有减少拷贝次数（例如直接读 string_t 布局），不是加线程。
+
+### 8.12 Arrow IPC 文件读写 —— 1.3.0 已接上
+
+DuckDB 2.0 的 C API 没有 Arrow IPC 入口，但社区扩展 `nanoarrow` 有：`read_arrow` 表函数、
+`COPY ... (FORMAT ARROW|ARROWS)` 写出、`to_arrow_ipc` 出消息、`scan_arrow_ipc` 读回流缓冲。
+所以这一层是**包一层 SQL**（`DB::DuckDB::ArrowFile` + `Connection.read-arrow/write-arrow/to-arrow-ipc`），
+不是再写一个编解码器。
+
+5 万行 × 3 列（1.4 MB）实测，对比纯 Raku IPC 编解码：
+
+| 动作 | DuckDB + nanoarrow | 纯 Raku |
+|---|---:|---:|
+| 读文件 → Raku 行 | 查询 4 ms + 装箱 230 ms | 1.58 s |
+| 写表 → 文件 | 44 ms | 2.79 s |
+| zstd 压缩 | 1.44 MB → 310 KB | 写不支持、读直接拒绝 |
+
+三条实测踩到的约束，改代码前先看：
+
+1. **`batch_size` 是上限不是配额**。DuckDB 不会产出小于自身向量（2048 行）的批，
+   所以 1 万行给 `:batch-size(1)` 仍是 5 批；不给则整份一个批。别拿它当「精确分批」用。
+2. **`to_arrow_ipc` 必须传子查询**。传裸表名（`to_arrow_ipc(t)`）会在扩展里触发内部断言：
+   `Expected struct child 1 to have length >= 1 but found child with length 0`。`arrow-to-ipc-sql`
+   因此一律生成 `(select * from "t")`。
+3. **BLOB 的默认解码是文本渲染**（可打印字节原样、其余 `\xHH`），拿不到原始字节。
+   `to-arrow-ipc` 走的是 `column-view($i).text.bytes-at($j)` 零拷贝出口，别再试图 `cast` 或拼接。
+
+边界（有意为之，别当 bug 修）：`LIST`/`STRUCT`/`MAP` 列仍走普通结果通道，出口是 DuckDB 的文本渲染；
+要结构用 `DB::DuckDB::Arrow` 的 C data 接口。扩展是社区件，默认只 `LOAD` 不 `INSTALL`
+（`:install` 才联网），错误文案里带两条命令。
 
 ---
 

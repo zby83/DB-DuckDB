@@ -295,6 +295,57 @@ class DB::DuckDB does DB
         self.session.write-parquet(|@args, |%options);
     }
 
+    # --------------------------------------------------------------- arrow
+
+    #| Read an Arrow IPC file (or a glob of them) as a normal result set.
+    #| See DB::DuckDB::Connection.read-arrow for the options.
+    #|
+    #|     $db.read-arrow('sales.arrow').hashes;
+    #|     $db.read-arrow('dir/*.arrow', :columns<id amount>);
+    #|
+    #| Needs DuckDB's nanoarrow community extension; pass `:install` to let
+    #| the driver install it, otherwise the call dies with the two commands.
+    #|
+    #| Two candidates for the same reason as `read-parquet`: a list of paths
+    #| must stay one argument.
+    multi method read-arrow(Str:D $path, *%options)
+    {
+        self.session.read-arrow($path, |%options);
+    }
+
+    multi method read-arrow(@paths, *%options)
+    {
+        self.session.read-arrow(@paths, |%options);
+    }
+
+    #| Write a table or a query to an Arrow IPC file.  See
+    #| DB::DuckDB::Connection.write-arrow for the options.
+    #|
+    #|     $db.write-arrow('out.arrow', 'events');
+    #|     $db.write-arrow('out.arrows', 'events');        # stream form
+    method write-arrow(*@args, *%options)
+    {
+        self.session.write-arrow(|@args, |%options);
+    }
+
+    #| Table or query -> Arrow IPC message bytes (stream form).
+    method to-arrow-ipc(*@args, *%options --> Blob)
+    {
+        self.session.to-arrow-ipc(|@args, |%options);
+    }
+
+    #| Whether Arrow file I/O is usable here (never throws).
+    method arrow-available(Bool :$install = False --> Bool)
+    {
+        self.session.arrow-available(:$install);
+    }
+
+    #| Version of the loaded nanoarrow library.
+    method nanoarrow-version(--> Version)
+    {
+        self.session.nanoarrow-version;
+    }
+
     #| File-level Parquet metadata (footer only).
     method parquet-metadata(Str:D $path --> List)
     {

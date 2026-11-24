@@ -42,6 +42,10 @@ changed since 0.9.2 - 1.0 adds the packaging and the compatibility promise, not 
   `:hive-partitioning`, `:columns`, `:stream`), `write-parquet` (a table or a query, with
   compression / row-group-size / partitioning), `parquet-metadata`, `parquet-schema`,
   `parquet-row-groups`
+* arrow files: `read-arrow` (a file, a glob or a list; `:columns`, `:union-by-name`,
+  `:filename`, `:hive-partitioning`, `:stream`), `write-arrow` (file or stream form,
+  `:format`, `:batch-size`, `:compression`), `to-arrow-ipc`, `arrow-available`,
+  `nanoarrow-version` — through DuckDB's `nanoarrow` community extension
 * `DB::DuckDB::Arrow`: `arrow-chunk`, `with-arrow-chunks`, `arrow-schema`,
   `with-arrow-table`, `arrow-import-schema`, `arrow-import-chunk` — both halves of the
   Arrow C data interface, no Arrow extension and no NanoArrow
@@ -71,8 +75,8 @@ contract is unbroken and moves independently of the distribution version.
 
 * `DB::DuckDB`, `DB::DuckDB::Connection`, `DB::DuckDB::Statement`, `DB::DuckDB::Result`,
   `DB::DuckDB::Appender`, `DB::DuckDB::ColumnView`, `DB::DuckDB::TextColumn`,
-  `DB::DuckDB::Chunk`, `DB::DuckDB::Parquet`, `DB::DuckDB::Arrow` and
-  `DB::DuckDB::Error`, with the methods listed under *Status*.
+  `DB::DuckDB::Chunk`, `DB::DuckDB::Parquet`, `DB::DuckDB::ArrowFile`,
+  `DB::DuckDB::Arrow` and `DB::DuckDB::Error`, with the methods listed under *Status*.
 * The switches documented in *Environment switches*: their names and meanings are part of
   1.x. A switch may gain values and may be documented later than it appears in code, but it
   will not be renamed or dropped before 2.0.
@@ -616,6 +620,67 @@ Measured on 1M rows x 4 columns (best of 3, single process, zstd):
 The reader is not a separate decode path, and does not need to be: reading a
 Parquet file costs what reading the equivalent table costs, within noise.
 
+## Arrow IPC files
+
+DuckDB 2.0 has no Arrow IPC entry point either. The community extension
+`nanoarrow` provides one -- `read_arrow`, `COPY ... (FORMAT ARROW|ARROWS)` and
+`to_arrow_ipc` -- and the driver wraps it the same way it wraps Parquet, so
+both formats behave alike at the API level.
+
+```raku
+# read: a file, a glob, or a list of files
+for $db.read-arrow('sales.arrow').hashes -> %row { ... }
+$db.read-arrow('data/*.arrow', :columns<id amount>).column-views[1].sum;
+$db.read-arrow(<a.arrow b.arrow>, :union-by-name);
+
+# write: the file form, which is what pandas' read_feather and polars read
+$db.write-arrow('out.arrow', 'events');                       # returns rows written
+$db.write-arrow('out.arrow', 'select * from events', :sql);
+$db.write-arrow('z.arrow', 'events', :compression<zstd>, :batch-size(50_000));
+
+# ... or the stream form, by name or by asking
+$db.write-arrow('out.arrows', 'events');
+$db.write-arrow('out.arrow', 'events', :format<stream>);
+
+# bytes instead of a file
+my Blob $bytes = $db.to-arrow-ipc('events');
+
+$db.arrow-available;          # can this instance do Arrow file I/O? (never throws)
+$db.nanoarrow-version;
+```
+
+`read-arrow` accepts both IPC forms whatever the name says, because DuckDB
+sniffs the content; the name only decides what `write-arrow` produces
+(`.arrows` = stream form, everything else = file form with the `ARROW1`
+footer). A compressed file is an ordinary file here.
+
+The extension is community software, so the driver never installs it behind
+your back: without it the call dies with the two commands to run
+(`INSTALL nanoarrow FROM community;` then `LOAD nanoarrow;`). Pass `:install`
+to have the driver do both, which needs network access to DuckDB's extension
+repository. Loading happens once per database instance.
+
+Measured on 50k rows x 3 columns (1.4 MB file), beside the pure Raku IPC codec
+this driver used to carry:
+
+| operation | DuckDB + nanoarrow | pure Raku codec |
+|---|---:|---:|
+| read file -> Raku rows | 4 ms + 0.23 s boxing | 1.58 s |
+| write table -> file | 44 ms | 2.79 s |
+| zstd compression | 1.44 MB -> 310 KB | not supported |
+
+Three things worth knowing:
+
+* `:batch-size` is a request, not a guarantee: DuckDB will not emit a batch
+  smaller than its standard vector (2048 rows), so `:batch-size(1)` on 10k
+  rows still writes 5 batches. Omitting it writes one.
+* Nested columns (`LIST` / `STRUCT` / `MAP`) arrive as DuckDB's text rendering,
+  the same as a table scan; `DB::DuckDB::Arrow` is the structure-preserving
+  route.
+* `to-arrow-ipc` always builds `(select * from "t")`: handing the extension a
+  bare table reference instead of a subquery trips an internal assertion on
+  DuckDB 2.0.0.
+
 ## SQL classification
 
 Ask DuckDB what a piece of SQL is, instead of guessing from the text.
@@ -816,16 +881,21 @@ raku -Ilib t/15-shim-cache.rakutest     # cache sweep: what is removed, what is 
                                         # and that it never empties a usable cache
 raku -Ilib t/16-text-column.rakutest    # the zero-copy text column: byte buffer, offsets,
                                         # slice windows, whole-window decode, NULLs
+raku -Ilib t/17-arrow-schema.rakutest   # Arrow schema for an empty and a populated result
+raku -Ilib t/18-parser.rakutest         # SQL classification through DuckDB's own parser
+raku -Ilib t/19-pointer-normalize.rakutest  # CArray pointer normalisation for rakupp
+raku -Ilib t/20-arrow-file.rakutest     # Arrow IPC files: read/write, both forms, batching,
+                                        # compression, to-arrow-ipc, extension gate, errors
 ```
 
-16 files, 526 top-level assertions (623 counting subtests), green on Rakudo 2026.09,
-Windows 11 and WSL Ubuntu.
+20 files, 631 top-level assertions (800 counting subtests), green on Rakudo 2026.09,
+Windows 11.
 
 No `prove` harness is required -- each file is a standalone `Test` script. To run the whole
 gate in one go and get a verdict:
 
 ```sh
-pwsh -File tools/release-check.ps1          # all 16, per-file ok / not ok, PASS or FAIL
+pwsh -File tools/release-check.ps1          # all 20, per-file ok / not ok, PASS or FAIL
 pwsh -File tools/release-check.ps1 -Filter 16-text   # one file
 ```
 

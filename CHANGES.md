@@ -6,6 +6,54 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.3.0 - 2026-11-24
+
+Arrow IPC files are read and written by DuckDB instead of by a Raku codec.
+DuckDB 2.0 has no Arrow IPC entry point of its own, but the community
+extension `nanoarrow` does, and it is an order of magnitude faster than
+parsing FlatBuffers in Raku (measured on 50k x 3 columns: read 4 ms, write
+44 ms, against 1.58 s / 2.79 s).
+
+### Added
+
+* **`DB::DuckDB::ArrowFile`** — statement builders plus the extension gate,
+  mirroring `DB::DuckDB::Parquet`: `arrow-installed`, `arrow-loaded`,
+  `ensure-arrow`, `arrow-format-for`, `arrow-read-sql`, `arrow-write-sql`,
+  `arrow-to-ipc-sql`.
+* **`read-arrow($path | @paths, ...)`** — `read_arrow` as an ordinary result
+  set. Options: `:columns` (pushed into the scan), `:union-by-name`,
+  `:filename`, `:hive-partitioning`, `:stream`, `:install`. Paths are bound,
+  one placeholder per file.
+* **`write-arrow($path, $source, ...)`** — file form (`ARROW1` footer, what
+  pandas' `read_feather` and polars read) for `.arrow` / `.feather` / `.ipc`,
+  stream form for `.arrows`; `:format` overrides, `:batch-size`,
+  `:compression` (uncompressed / lz4 / zstd), `:sql` for a query source.
+* **`to-arrow-ipc($source)`** — a table or query as Arrow IPC message bytes
+  (stream form), optionally compressed, for callers that want the bytes
+  rather than a file.
+* **`arrow-available` / `nanoarrow-version`**, on the connection and on the
+  driver.
+* `t/20-arrow-file.rakutest` — 13 subtests / 66 assertions over eight
+  fixtures written by an independent Arrow encoder, both write forms,
+  batching, compression, BLOB bytes and the failure paths.
+
+### Notes
+
+* The extension is **loaded on demand and never installed behind the
+  caller's back**. Without it the call dies with the two commands to run;
+  `:install` opts into `INSTALL nanoarrow FROM community`, which needs
+  network access. `LOAD` is once per database instance.
+* `batch_size` is a request, not a guarantee: DuckDB will not emit a batch
+  smaller than its standard vector (2048 rows).
+* `to_arrow_ipc` is always invoked as `(select * from "t")` — handing the
+  extension a bare table reference trips an internal assertion on 2.0.0.
+* Nested columns (`LIST` / `STRUCT` / `MAP`) still leave the ordinary result
+  path as text; `DB::DuckDB::Arrow` remains the structure-preserving route.
+* BLOB decoding is unchanged (DuckDB's text rendering). Raw payload bytes
+  are reachable through `column-view($i).text.bytes-at($j)`, which is what
+  `to-arrow-ipc` uses.
+* 20 test files / 631 top-level assertions (800 counting subtests).
+
 ## 1.2.2 - 2026-11-24
 
 Dependency maintenance for the DuckDB 2.0 LTS Windows build.

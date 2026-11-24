@@ -5,6 +5,7 @@ use DB::DuckDB::Statement;
 use DB::DuckDB::Decoder;
 use DB::DuckDB::Appender;
 use DB::DuckDB::Parquet;
+use DB::DuckDB::ArrowFile;
 use DB::DuckDB::Parser;
 
 class DB::DuckDB::Connection does DB::Connection
@@ -30,6 +31,11 @@ class DB::DuckDB::Connection does DB::Connection
     # table name -> ordered column names, so the appender path can check that
     # a positional INSERT really is in table order.
     has %!table-columns;
+
+    # Whether `LOAD nanoarrow` has succeeded on this database instance.  The
+    # extension load is instance wide, but caching per connection only costs
+    # one redundant `LOAD` if two connections race -- and `LOAD` is idempotent.
+    has Bool $!arrow-loaded = False;
 
     # Counter behind the names of the TEMP staging tables `execute-many`
     # creates for ON CONFLICT batches; only has to be unique per connection.
@@ -849,5 +855,166 @@ class DB::DuckDB::Connection does DB::Connection
     {
         die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
         self.query('select * from parquet_metadata(?)', $path).hashes.List;
+    }
+
+    # --------------------------------------------------------------- arrow
+    #
+    # Arrow IPC files are read and written by DuckDB's `nanoarrow` community
+    # extension -- `read_arrow` and `COPY ... (FORMAT ARROW|ARROWS)` -- not by
+    # a Raku decoder.  The extension is loaded on demand (see
+    # DB::DuckDB::ArrowFile) and installed only when asked to.
+    #
+    # Nested columns (LIST / STRUCT / MAP) leave these methods the way the
+    # ordinary result path renders them -- text such as `[a, b]` or
+    # `{'name': ann, 'age': 30}`.  Structure preserving access is
+    # DB::DuckDB::Arrow's job, not this file API's.
+
+    method !arrow-gate(Bool :$install = False --> Nil)
+    {
+        die DB::DuckDB::Error.new(message => 'connection is closed') if $!closed;
+        return if $!arrow-loaded;
+        $!arrow-loaded = ensure-arrow(self, :$install);
+    }
+
+    #| Read an Arrow IPC file -- or a glob like `dir/*.arrow` -- as an
+    #| ordinary result set.  The file form and the stream form are both
+    #| accepted whatever the extension says, because DuckDB sniffs the
+    #| content; the name only matters when writing.
+    #|
+    #|     $db.read-arrow('sales.arrow').column-views[0].sum;
+    #|     $db.read-arrow('dir/*.arrow', :columns<id amount>);
+    #|     $db.read-arrow('x.arrow', :install);      # install nanoarrow
+    #|
+    #| Pass `:install` to let the driver run `INSTALL nanoarrow FROM
+    #| community` when the extension is missing.  Without it the call dies
+    #| with the two commands to run instead of touching the network.
+    #|
+    #| The column list is pushed into the scan, so `:columns` is a real
+    #| saving, not a filter applied after the fact.
+    multi method read-arrow(Str:D $path,
+                            Bool :union-by-name($union-by-name) = False,
+                            Bool :$filename = False,
+                            Bool :hive-partitioning($hive-partitioning),
+                            :columns($columns),
+                            Bool :$stream = False,
+                            Bool :$install = False)
+    {
+        self!arrow-gate(:$install);
+
+        self.query(
+            arrow-read-sql(:columns($columns), :union-by-name($union-by-name),
+                           :filename($filename),
+                           :hive-partitioning($hive-partitioning)),
+            $path, :$stream,
+        );
+    }
+
+    #| Read several Arrow files as one result set.  One placeholder per file,
+    #| so the names are never spliced into SQL.
+    multi method read-arrow(@paths,
+                            Bool :union-by-name($union-by-name) = False,
+                            Bool :$filename = False,
+                            Bool :hive-partitioning($hive-partitioning),
+                            :columns($columns),
+                            Bool :$stream = False,
+                            Bool :$install = False)
+    {
+        self!arrow-gate(:$install);
+        die DB::DuckDB::Error.new(message => 'read-arrow needs at least one path')
+            unless @paths.elems;
+
+        self.query(
+            arrow-read-sql(:columns($columns), :union-by-name($union-by-name),
+                           :filename($filename),
+                           :hive-partitioning($hive-partitioning),
+                           :path-count(@paths.elems)),
+            |@paths, :$stream,
+        );
+    }
+
+    #| Write a table or a query to an Arrow IPC file.
+    #|
+    #|     $db.write-arrow('out.arrow', 'events');                  # file form
+    #|     $db.write-arrow('out.arrows', 'events');                 # stream form
+    #|     $db.write-arrow('out.arrow', 'select * from events', :sql);
+    #|     $db.write-arrow('z.arrow', 'events', :compression<zstd>, :batch-size(50_000));
+    #|
+    #| The format follows the name unless `:format<file|stream>` overrides it:
+    #| `.arrows` writes the stream form, everything else (`.arrow`,
+    #| `.feather`, `.ipc`) the file form that pandas' `read_feather` and
+    #| polars' `read_ipc` expect.  An existing file is overwritten, the same
+    #| as `write-parquet`.
+    #|
+    #| `:batch-size` is rows per record batch -- it decides how many batches a
+    #| reader sees, not how much memory the write needs.
+    method write-arrow(Str:D $path, Str:D $source, Bool :$sql = False, Str :$schema,
+                       Str :$format, Int :batch-size($batch-size),
+                       Str :$compression, Bool :$install = False --> Int)
+    {
+        self!arrow-gate(:$install);
+
+        self.execute(
+            arrow-write-sql($path, $source, :$sql, :$schema,
+                            :format($format // arrow-format-for($path)),
+                            :$batch-size, :$compression),
+            :finish(False),
+        );
+    }
+
+    #| Serialise a table or a query to Arrow IPC messages as one byte stream
+    #| (the stream form, schema message first).
+    #|
+    #|     my Blob $bytes = $db.to-arrow-ipc('events');
+    #|     $db.to-arrow-ipc('select ...', :sql, :compression<zstd>, :compression-level(3));
+    #|
+    #| This is the in-memory counterpart of `write-arrow`: whatever consumes
+    #| the bytes -- a socket, a cache, another Arrow reader -- gets exactly
+    #| what `COPY ... (FORMAT ARROWS)` would have written.
+    method to-arrow-ipc(Str:D $source, Bool :$sql = False, Str :$schema,
+                        Str :$compression, Int :$compression-level,
+                        Bool :$install = False --> Blob)
+    {
+        self!arrow-gate(:$install);
+
+        my $res = self.query(
+            arrow-to-ipc-sql($source, :$sql, :$schema,
+                             :$compression, :$compression-level)
+        );
+
+        # The messages arrive as a BLOB column.  A BLOB decodes to DuckDB's
+        # *text* rendering by default (printable bytes verbatim, everything
+        # else as \xHH), which is not the byte stream we need, so this uses
+        # the zero-copy text view instead: `.bytes-at` hands back the raw
+        # payload without building a Str per message.
+        my $messages = $res.column-view(0).text;
+        my Buf $buf = Buf.new;
+        $buf.append($messages.bytes-at($_)) for ^$messages.elems;
+
+        Blob.new($buf);
+    }
+
+    #| Can this connection read and write Arrow files?  Never throws: a
+    #| missing extension, a closed connection or a failed load all answer
+    #| False, which is what callers want for a capability check.
+    method arrow-available(Bool :$install = False --> Bool)
+    {
+        return False if $!closed;
+        return True if $!arrow-loaded;
+
+        my Bool $ok = False;
+        {
+            CATCH { default { } }
+            $ok = ensure-arrow(self, :$install);
+        }
+        $!arrow-loaded = True if $ok;
+        $ok;
+    }
+
+    #| Version of the loaded nanoarrow library, e.g. `v0.10.0`.
+    method nanoarrow-version(--> Version)
+    {
+        self!arrow-gate;
+        my $v = self.query('select nanoarrow_version() as v').value;
+        Version.new($v.subst('-SNAPSHOT', ''));
     }
 }
