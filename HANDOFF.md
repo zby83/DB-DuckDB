@@ -41,6 +41,16 @@
 > 三个实测坑写进了 §8.12：`batch_size` 受 2048 行向量下限约束、`to_arrow_ipc` 必须传子查询
 > 否则扩展内部断言、BLOB 默认解码是文本渲染（字节要走 `column-view($i).text.bytes-at($j)`）。
 > 19 → 20 个测试文件、618 → 631 条顶层断言（800 计子测试）。
+>
+> **1.3.1 补记**：修 `ColumnView.int64` 拼 128 位（HUGEINT / DECIMAL）时高字未做补码扩展
+> —— `(-0.0001)::DECIMAL(20,4)` 曾被解成 `3.4e34`。`Result.hashes` / `Result.row`
+> 走文本转换所以一直是对的，只有从 `ColumnView` 物化列（Duckula `Frame.rows`、
+> Rakuish `Table.sql`）才会踩到；补 7 条 `128-bit columns decode as signed` 回归，
+> 用 `cast(... as varchar)` 作真值。全套 20 文件 / 632 顶层断言（808 计子测试）。
+>
+> **跨仓库交接**：Arrow 读写在 Rakuish / DB::DuckDB / Duckula 三层的分工、版本对应关系、
+> 以及遗留的「C data 逐层读」旁路（下一步就要动本仓库的 `ColumnView`），
+> 见 `C:/Users/Admin/rakuish/docs/HANDOFF-2026-11-24-arrow.md`。
 
 ---
 
