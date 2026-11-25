@@ -6,6 +6,26 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.4.1 - 2026-11-25
+
+### Fixed
+
+* **`zef install .` failed its own test phase from a clean dependency state.**
+  `zef` runs tests inside a temporary `CompUnit::Repository::Staging`
+  repository holding the distribution and its dependencies, passed to the
+  test process as an `-I` option.  The four tests that compare the C shims
+  against the pure Raku decoders spawn `t/*-digest.raku` child processes
+  with a hardcoded `-Ilib`, and Raku does not forward `-I` repositories to
+  children, so the children could not find `DB` (and, with only the
+  file-system repositories forwarded, not `DB::DuckDB` either).  `t/04`,
+  `t/10`, `t/12` and `t/13` now pass the parent's `$*REPO.repo-chain` on to
+  the digest scripts — `path-spec` for installation and staging
+  repositories, the absolute prefix for file-system ones.  No library code
+  changed.
+
+  Verified with `DB` and `Concurrent::Stack` uninstalled: the full
+  `zef install .` reports `Testing [OK]` and exits 0.
+
 ## 1.3.1 - 2026-11-24
 
 ### Fixed

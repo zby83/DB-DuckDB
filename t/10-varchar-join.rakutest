@@ -109,11 +109,26 @@ if $shim {
     my $exe    = $*EXECUTABLE.absolute;
     my $script = $?FILE.IO.parent.add('varchar-join-digest.raku').absolute;
 
+    # A child process does not inherit the repositories this script was
+    # started with.  Under `zef install` the dependencies and this
+    # distribution live in a CompUnit::Repository::Staging repository that is
+    # only on the parent's chain, so pass every non-implicit repository on.
+    my @repo-args = $*REPO.repo-chain
+        .grep({
+            .path-spec ne 'ap#' && .path-spec ne 'nqp#'
+                && .path-spec ne 'perl5#'
+        })
+        .map({
+            .^name eq 'CompUnit::Repository::FileSystem'
+                ?? '-I' ~ .prefix.absolute.Str
+                !! '-I' ~ .path-spec
+        });
+
     sub run-digest(*%env --> Str) {
         my %e = %*ENV;
         %e{$_}:delete for %env.keys;
         %e{$_} = %env{$_} for %env.keys;
-        my $proc = run($exe, '-Ilib', $script, :out, :err, :env(%e));
+        my $proc = run($exe, |@repo-args, $script, :out, :err, :env(%e));
         my $out  = $proc.out.slurp(:close);
         my $err  = $proc.err.slurp(:close);
         is $proc.exitcode, 0, "digest script exits cleanly ({ %env.raku })" or diag $err;

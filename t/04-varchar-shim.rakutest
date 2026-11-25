@@ -90,6 +90,21 @@ if $shim {
     my $exe    = $*EXECUTABLE.absolute;
     my $script = $?FILE.IO.parent.add('varchar-digest.raku').absolute;
 
+    # A child process does not inherit the repositories this script was
+    # started with.  Under `zef install` the dependencies and this
+    # distribution live in a CompUnit::Repository::Staging repository that is
+    # only on the parent's chain, so pass every non-implicit repository on.
+    my @repo-args = $*REPO.repo-chain
+        .grep({
+            .path-spec ne 'ap#' && .path-spec ne 'nqp#'
+                && .path-spec ne 'perl5#'
+        })
+        .map({
+            .^name eq 'CompUnit::Repository::FileSystem'
+                ?? '-I' ~ .prefix.absolute.Str
+                !! '-I' ~ .path-spec
+        });
+
     sub run-digest(Bool $without-shim --> Str) {
         my %env = %*ENV;
         if $without-shim {
@@ -98,7 +113,7 @@ if $shim {
         else {
             %env<DB_DUCKDB_NO_VARCHAR_SHIM>:delete;
         }
-        my $proc = run($exe, '-Ilib', $script, :out, :err, :env(%env));
+        my $proc = run($exe, |@repo-args, $script, :out, :err, :env(%env));
         my $out = $proc.out.slurp(:close);
         my $err = $proc.err.slurp(:close);
         is $proc.exitcode, 0, "digest script exits cleanly (shim={!$without-shim})"
