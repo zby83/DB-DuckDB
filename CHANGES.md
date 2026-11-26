@@ -6,6 +6,22 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.4.2 - 2026-11-26
+
+### Changed
+
+* **Require `Alien::Libduckdb:ver<1.2.2+>`.** 1.2.1 passed `--force-local` to
+  `tar` unconditionally; on Windows the `tar` on PATH is bsdtar, which rejects
+  that option (`Option --force-local is not supported`), so every prebuilt
+  archive failed to extract and the prebuilt path was dead there - Windows
+  amd64 ended up with no library at all. 1.2.2 extracts correctly (plain tar,
+  then `--force-local`, then a system `bsdtar` fallback) and adds
+  `ALIEN_LIBDUCKDB_PREBUILT_DIR` to install straight from an already-unpacked
+  official archive, which is what this binding needs on Windows amd64: the
+  official `windows_amd64` DLL, not the `windows_amd64_mingw` one a local
+  MinGW build produces, because upstream ships no `excel` extension for the
+  MinGW platform. No C API or public Raku API change; `api` stays at `1`.
+
 ## 1.4.1 - 2026-11-25
 
 ### Fixed

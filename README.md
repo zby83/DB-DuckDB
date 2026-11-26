@@ -93,7 +93,7 @@ contract is unbroken and moves independently of the distribution version.
 ## Requirements
 
 * Raku 6.d / Rakudo (tested on Rakudo 2026.09, Windows 11 and WSL Ubuntu)
-* `DB`, plus `Alien::Libduckdb:ver<1.2.1+>`, which puts a libduckdb where this
+* `DB`, plus `Alien::Libduckdb:ver<1.2.2+>`, which puts a libduckdb where this
   module can find it: the official prebuilt archive in seconds, a cmake source
   build as fallback elsewhere (5-20 minutes). On Windows amd64 the official
   DLL is required so core extensions like `excel` can load. `zef` resolves
@@ -138,10 +138,13 @@ no usable library left, and never touches the library the process resolved.
 The DuckDB C API is not ABI-stable across majors: `duckdb_result` is passed by
 value, the `DUCKDB_TYPE` enum was renumbered, and the by-value accessors moved.
 This binding is written and tested against **DuckDB 2.x**, so `META6.json`
-asks for `Alien::Libduckdb:ver<1.2.1+>` - the release that ships the official
-libduckdb 2.0.0 prebuilt DLL on Windows amd64 - instead of whatever is newest.
-Bumping that pin is a deliberate act: read `duckdb.h`, check the result struct
-layout, run `t/`, then bump.
+asks for `Alien::Libduckdb:ver<1.2.2+>` - the first release whose Windows
+prebuilt extraction actually works (1.2.1 handed `--force-local` to a bsdtar
+that rejects it, so no archive unpacked) and whose
+`ALIEN_LIBDUCKDB_PREBUILT_DIR` can install straight from an unpacked
+`windows_amd64` archive - instead of whatever is newest. Bumping that pin is
+a deliberate act: read `duckdb.h`, check the result struct layout, run `t/`,
+then bump.
 
 As a second line of defence, the driver calls `duckdb_library_version()` right
 before it opens its first database handle and refuses to continue when the
