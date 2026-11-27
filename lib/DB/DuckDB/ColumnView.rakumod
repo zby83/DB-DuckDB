@@ -653,16 +653,39 @@ class DB::DuckDB::ColumnView
 
     # --- aggregates ------------------------------------------------------
     #| Walk every chunk once and reduce.  NULLs are skipped, matching SQL.
+    #|
+    #| Three things used to be wrong here:
+    #|
+    #| 1. Only raw columns were reduced.  VARCHAR / DATE / TIMESTAMP columns
+    #|    are not raw, so the method bailed out and answered Any for every
+    #|    such column -- `.min` on a text column looked empty even when it was
+    #|    not.  They now take the decoded path and compare as values.
+    #| 2. 128 bit types (HUGEINT / UHUGEINT / DECIMAL wider than 18 digits)
+    #|    store two 64 bit words per element.  The loop read `$ca[$k]` alone,
+    #|    i.e. the *low words of consecutive elements*, and summed garbage:
+    #|    0..9 came back as 10, a negative column produced ~1.47e20.  The pair
+    #|    is now reassembled exactly the way `.int64` does it.
+    #| 3. DECIMAL summed through a float accumulator (`$is-int` was False for
+    #|    DECIMAL), so the unscaled integers lost precision before scaling.
+    #|    They now accumulate as Int and are scaled once at the end.
     method !agg(Str $kind --> Mu)
     {
         self!guard;
-        return Any unless $!raw;
+
+        unless $!raw {
+            my @vals = $!lazy ?? self!lazy-all !! (@!boxed.List // ());
+            return self!agg-decoded($kind, @vals);
+        }
         return Any if $!elems == 0;
 
-        my Bool $is-int = !self.is-float && $!tid != DUCKDB_TYPE_DECIMAL;
-        my int $op = $kind eq 'sum' ?? 0 !! ($kind eq 'min' ?? 1 !! 2);
-        my Mu $acc = $kind eq 'sum' ?? ($is-int ?? 0 !! 0e0) !! Mu;
-        my Int $count = 0;
+        my Bool $is-float = self.is-float;
+        my Bool $is-dec   = $!tid == DUCKDB_TYPE_DECIMAL;
+        my Bool $is-bool  = $!tid == DUCKDB_TYPE_BOOLEAN;
+        my Bool $is-wide  = $!width == 16;
+        my Bool $is-int   = !$is-float && !$is-dec;
+        my int $op        = $kind eq 'sum' ?? 0 !! ($kind eq 'min' ?? 1 !! 2);
+        my Mu $acc        = $kind eq 'sum' ?? ($is-float ?? 0e0 !! 0) !! Mu;
+        my Int $count     = 0;
 
         my @b = @!bases; my @r = @!rows; my @m = @!mask;
         for ^@b.elems -> int $s {
@@ -690,7 +713,16 @@ class DB::DuckDB::ColumnView
                         $valid = ($word +& (1 +< ($k % 64))) != 0;
                     }
                     if $valid {
-                        my Mu $v = $ca[$k];
+                        my Mu $v;
+                        if $is-wide {
+                            my Int $lo = $ca[$k * 2].Int;
+                            my Int $hi = $ca[$k * 2 + 1].Int;
+                            $hi -= 2 ** 64 if !self.is-unsigned && $hi >= 2 ** 63;
+                            $v = $hi * (2 ** 64) + $lo;
+                        }
+                        else {
+                            $v = $ca[$k];
+                        }
                         # An integer opcode beats three string comparisons in
                         # this loop, which runs once per value.
                         if $op == 0 {
@@ -713,23 +745,52 @@ class DB::DuckDB::ColumnView
 
         given $kind {
             when 'sum' {
-                return $acc if $is-int;
                 return $!scale == 0 ?? $acc.Num !! $acc.Num / (10 ** $!scale).Num
-                    if $!tid == DUCKDB_TYPE_DECIMAL;
+                    if $is-dec;
+                return $acc if $is-int;
                 $acc.Num;
             }
             # A DECIMAL aggregate must come back as the same fixed point
             # string the element accessor produces, not the raw unscaled
             # integer that happens to be stored in the vector.
-            when 'min' { $!tid == DUCKDB_TYPE_DECIMAL
-                         ?? self!decimal-text($acc.Int)
-                         !! ($is-int ?? $acc.Int !! $acc.Num) }
-            when 'max' { $!tid == DUCKDB_TYPE_DECIMAL
-                         ?? self!decimal-text($acc.Int)
-                         !! ($is-int ?? $acc.Int !! $acc.Num) }
+            when 'min' { $is-dec ?? self!decimal-text($acc.Int)
+                         !! ($is-bool ?? $acc.Bool !! ($is-int ?? $acc.Int !! $acc.Num)) }
+            when 'max' { $is-dec ?? self!decimal-text($acc.Int)
+                         !! ($is-bool ?? $acc.Bool !! ($is-int ?? $acc.Int !! $acc.Num)) }
         }
     }
 
+    #| The decoded counterpart of `!agg`: used for every column that is not
+    #| read straight out of the vector (text, dates, ENUM, ...).  Values are
+    #| already boxed, so min/max reduce with a plain comparison.  A decoded
+    #| column is never numeric -- every numeric type has a raw width -- so
+    #| `sum` answers Any, which is what it always did and what makes `mean`
+    #| answer Any instead of warn.
+    method !agg-decoded(Str $kind, @vals --> Mu)
+    {
+        my Bool $is-min = $kind eq 'min';
+        return Any unless $is-min || $kind eq 'max';
+
+        my Mu $acc = Mu;
+        my Int $count = 0;
+
+        for @vals -> $v {
+            next unless $v.defined;
+            # `cmp` compares numbers numerically and strings lexicographically;
+            # `>=` / `<=` would numify a Str and hand back a Failure instead
+            # (which is why max used to answer the minimum value).
+            if $is-min {
+                $acc = ($acc.defined && ($v cmp $acc) != Order::Less) ?? $acc !! $v;
+            }
+            else {
+                $acc = ($acc.defined && ($v cmp $acc) != Order::More) ?? $acc !! $v;
+            }
+            $count++;
+        }
+
+        return Any if $count == 0;
+        $acc;
+    }
     #| SUM over the column, NULLs skipped.  Int for integer columns, Num for
     #| FLOAT/DOUBLE and for DECIMAL (already scaled).
     method sum(--> Mu) { self!agg('sum') }
@@ -765,12 +826,16 @@ class DB::DuckDB::ColumnView
         $count;
     }
 
-    #| `.sum` divided by `.count`; undefined for an all-NULL column.
+    #| `.sum` divided by `.count`; undefined for an all-NULL column, and for
+    #| columns that have no sum at all (text, dates): averaging those used to
+    #| divide Any by the count and print an "uninitialized value" warning.
     method mean(--> Mu)
     {
         my Int $count = self.count;
         return Any if $count == 0;
-        self.sum / $count;
+        my Mu $sum = self.sum;
+        return Any unless $sum.defined;
+        $sum / $count;
     }
 
     #| A new view over rows [$from, $from + $count).  The result is backed

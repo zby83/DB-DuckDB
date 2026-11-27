@@ -95,6 +95,62 @@ my $again = $conn.query('SELECT bi FROM wide');
 $again.column-views;
 throws-like { $again.column-views }, X::AdHoc, 'second read refused', message => rx/first\s+reader/;
 
+# --- v1.4.3: aggregates over 128 bit, text and temporal columns ----------
+#
+# These three families used to answer wrong or empty values: 128 bit types
+# (HUGEINT clamped to int64 before) summed the low/high word pairs, non-raw
+# columns bailed out of !agg and answered Any, and DECIMAL summed through a
+# float accumulator.  The assertions below pin the arithmetic down instead of
+# comparing to the array path, because the array path hands 128 bit and text
+# values back as strings.
+
+my $agg = $conn.query('SELECT hi, dec6, vs, d, ts, nul, ubi, b FROM wide').column-views;
+
+is $agg[0].sum, 12_497_500_000_000_000_000, 'hugeint sum reads both 128 bit words';
+is $agg[0].min, 0, 'hugeint min';
+is $agg[0].max, 4_999_000_000_000_000, 'hugeint max';
+is $agg[6].sum, 12_497_500, 'ubigint sum';
+
+is $agg[1].sum, 15_421_915_000e0, 'decimal(38,6) sum accumulates unscaled ints';
+is $agg[1].min, '0.000000', 'decimal(38,6) min is fixed point text';
+is $agg[1].max, '6168766.000000', 'decimal(38,6) max is fixed point text';
+
+is $agg[2].min, 'v1', 'varchar min is a value, not Any';
+is $agg[2].max, 'v999', 'varchar max is a value, not Any';
+ok !$agg[2].sum.defined, 'varchar has no sum';
+ok !$agg[2].mean.defined, 'varchar has no mean (and no uninitialized warning)';
+
+my @nul = (^5000).grep({ $_ % 13 != 0 && $_ % 17 != 0 }).map(* * 11);
+is $agg[5].sum, @nul.sum, 'nullable bigint sum still skips NULLs';
+is $agg[5].min, @nul.min, 'nullable bigint min still skips NULLs';
+is $agg[7].min, Bool::False, 'boolean min answers a Bool';
+
+# temporal and text columns: min/max must compare and answer, sum/mean not
+$conn.execute(q{CREATE TABLE pin AS SELECT * FROM (VALUES (DATE '2024-01-02'), (DATE '2023-12-31'), (NULL)) t(d)});
+$conn.execute(q{CREATE TABLE pin_ts AS SELECT * FROM (VALUES (TIMESTAMP '2024-01-02 03:04:05'), (TIMESTAMP '2020-05-06 07:08:09'), (NULL)) t(ts)});
+$conn.execute(q{CREATE TABLE pin_v AS SELECT * FROM (VALUES ('b'::VARCHAR), ('a'::VARCHAR), (NULL)) t(v)});
+
+my $pd = $conn.query('SELECT d FROM pin').column-views[0];
+is $pd.min, '2023-12-31', 'date min compares as text';
+is $pd.max, '2024-01-02', 'date max compares as text';
+ok !$pd.sum.defined, 'date has no sum';
+ok !$pd.mean.defined, 'date has no mean';
+
+my $pt = $conn.query('SELECT ts FROM pin_ts').column-views[0];
+is $pt.min, '2020-05-06 07:08:09', 'timestamp min compares as text';
+is $pt.max, '2024-01-02 03:04:05', 'timestamp max compares as text';
+
+my $pv = $conn.query('SELECT v FROM pin_v').column-views[0];
+is $pv.min, 'a', 'varchar min on a three value column';
+is $pv.max, 'b', 'varchar max on a three value column';
+
+# a fully NULL column still answers Any, and mean no longer warns
+$conn.execute('CREATE TABLE pin_null AS SELECT NULL::BIGINT AS n FROM range(0, 4)');
+my $pn = $conn.query('SELECT n FROM pin_null').column-views[0];
+is $pn.sum, 0, 'sum over an all NULL column is 0';
+ok !$pn.min.defined, 'min over an all NULL column is Any';
+ok !$pn.mean.defined, 'mean over an all NULL column is Any';
+
 # a materialised (non-streaming) view is never expired
 is $again.is-streaming, False, 'plain result is not streaming';
 

@@ -6,6 +6,37 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.4.3 - 2026-11-27
+
+### Fixed
+
+* **`ColumnView` aggregates were wrong for 128-bit columns, text/time columns,
+  and DECIMAL columns.** Three separate defects in one code path:
+
+  * 128-bit types (HUGEINT, UHUGEINT, and DECIMAL with more than 18 digits) are
+    stored as two 64-bit words, but `sum`/`min`/`max`/`mean` read the elements
+    as a flat `uint64` array and therefore consumed the low word and the high
+    word of *different* elements. A HUGEINT column holding `0..9` summed to
+    `10` instead of `45`, and a column of `-(0..9)` summed to `147573952589676412914`
+    (the sign-extension bits leaking into the accumulator). The pair is now
+    reassembled with the same sign extension `int64()` already used, so
+    `sum` over 128-bit columns is exact - including sums past 2^63.
+  * Non-raw columns (VARCHAR, DATE, TIMESTAMP, ...) returned `Any` for
+    `min`/`max`, because `!agg` bailed out on `!$!raw` before looking at the
+    decoded values. They are now compared with `cmp` (Raku's `<=`/`>=` numify
+    a Str into a `Failure`, which is why string `max` used to return the
+    minimum).
+  * DECIMAL columns started the accumulator at `0e0`, so precision was lost
+    before the final scaling (`sum` came back with a float, not an exact
+    decimal). They now accumulate in integers with a single scaled division;
+    `BOOLEAN` `min`/`max` return a `Bool`, and `mean` returns `Any` when `sum`
+    is undefined instead of warning "Use of uninitialized value".
+
+  `t/06-column-view.rakutest` grew from 42 to 61 tests covering 128-bit sums
+  (including values past `int64`), wide DECIMALs, VARCHAR/DATE/TIMESTAMP
+  min/max, nullable and all-NULL columns, and BOOLEAN aggregates. No C API or
+  public Raku API change; `api` stays at `1`.
+
 ## 1.4.2 - 2026-11-26
 
 ### Changed
