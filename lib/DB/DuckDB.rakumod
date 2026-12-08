@@ -29,6 +29,9 @@ use DB::DuckDB::Connection;
 #|     my $fast = DB::DuckDB.new(:preserve-insertion-order(False), :threads(8));
 class DB::DuckDB does DB
 {
+    #| 本驱动的发布版本；与 META6.json 的 version 保持同步。
+    our $VERSION = '1.5.0';
+
     has Str $.path = ':memory:';
 
     #| Worker threads DuckDB may use; undefined keeps DuckDB's default.
@@ -151,6 +154,13 @@ class DB::DuckDB does DB
     method library-version(--> Str)
     {
         take-cstr(duckdb-library-version());
+    }
+
+    #| This distribution's version, e.g. `DB::DuckDB.version` / `$db.version`.
+    #| 与 `library-version` 区分：那个是原生 libduckdb 的版本。
+    method version(--> Version)
+    {
+        Version.new($VERSION);
     }
 
     #| The driver's own long-lived connection, created on first use so that

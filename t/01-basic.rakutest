@@ -10,6 +10,10 @@ my $db = DB::DuckDB.new(path => $db-file.absolute);
 isa-ok $db, 'DB::DuckDB', 'driver instantiated';
 ok $db.library-version.chars > 0, "libduckdb {$db.library-version} linked";
 
+my $meta = $?FILE.IO.parent.parent.add('META6.json').slurp;
+my $meta-version = $meta.match(/'"version"' \s* ':' \s* '"' (<[0..9.]>+) '"'/)[0].Str;
+is $db.version, Version.new($meta-version), 'driver version matches META6.json';
+
 # ---------------------------------------------------------------- basics
 is $db.query('select 42').value, 42, 'scalar query';
 

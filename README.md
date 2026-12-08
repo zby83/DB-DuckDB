@@ -31,7 +31,7 @@ for $db.query('select * from foo').hashes -> %row {
 1.0.0. Everything below is implemented and covered by tests. The query path has not
 changed since 0.9.2 - 1.0 adds the packaging and the compatibility promise, not features:
 
-* driver: `new`, `connect`, `query`, `execute`, `close`, `library-version`
+* driver: `new`, `connect`, `query`, `execute`, `close`, `version`, `library-version`
 * connection: `prepare`, `prepare-nocache`, `query`, `execute`, `begin`, `commit`, `rollback`, `ping`, `finish`
 * statement: positional `?` and named `$name` placeholders (DuckDB syntax; `:name` is not supported), binding and rebinding, `execute`
 * result: `value`, `row`, `array`, `hash`, `arrays`, `hashes`, `column`, `column-view`, `column-views`, `column-arrays`, `:parallel`, `:degree`, `:stream`, `chunks`, `is-streaming`, `names`, `rows`, `rows-changed`, `free`

@@ -6,6 +6,17 @@ backwards-compatible way, and anything that breaks the documented public API wai
 `api` in `META6.json` stays at `"1"` while the `DB` role contract is unbroken; it is bumped
 only when that contract itself changes, independently of the distribution version.
 
+## 1.5.0 - 2026-12-08
+
+### Added
+
+* **`DB::DuckDB.version`** returns this distribution's version as a `Version`
+  (callable on the type object or any instance), plus `$DB::DuckDB::VERSION`
+  for the raw string. It is deliberately distinct from `library-version`,
+  which reports the linked native libduckdb. `t/01-basic.rakutest` now checks
+  the accessor against `META6.json` so the two cannot drift. No change to the
+  `DB` role contract; `api` stays at `1`.
+
 ## 1.4.3 - 2026-11-27
 
 ### Fixed

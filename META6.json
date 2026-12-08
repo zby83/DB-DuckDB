@@ -1,6 +1,6 @@
 {
   "name": "DB::DuckDB",
-  "version": "1.4.3",
+  "version": "1.5.0",
   "auth": "zef:skyter10086",
   "authors": [
     "skyter10086"
